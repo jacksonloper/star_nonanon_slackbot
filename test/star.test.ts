@@ -48,3 +48,11 @@ test('three options level on everything is a three-way tie', () => {
     assert.equal(t.winner, null);
     assert.deepEqual(t.tied.sort(), [0, 1, 2]);
 });
+
+test('three level for second place skip head to head and go to 5s, as BetterVoting does', () => {
+    // A is first on 15. B, C and D all have 5. B has a 5; C and D don't.
+    const t = tallyStar(4, [[5, 5, 2, 0], [5, 0, 3, 1], [5, 0, 0, 4]]);
+    assert.deepEqual(t.totals, [15, 5, 5, 5]);
+    assert.deepEqual(t.finalists, [0, 1]);
+    assert.equal(t.winner, 0);
+});

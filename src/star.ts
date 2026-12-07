@@ -2,8 +2,10 @@
 // Add up everyone's scores; the two highest go to a runoff; in the runoff each ballot
 // counts for whichever of the two it scored higher, and the one with more ballots wins.
 //
-// Ties follow the order Equal Vote recommends, minus the final coin toss: where the
-// rules run out, this reports a tie instead of picking at random.
+// Ties are broken the way BetterVoting's tabulator does it (Tabulators/Star.ts), minus the
+// final coin toss: where its rules would pick at random, this reports a tie.
+//   For a place in the runoff: head to head if exactly two are level, then most 5s.
+//   In the runoff: higher total score, then most 5s.
 
 export interface Tally {
     voters: number;
@@ -31,8 +33,7 @@ export function tallyStar(nOptions: number, ballots: number[][]): Tally {
     /** Positive if a beats b head to head, negative if b beats a. */
     const headToHead = (a: number, b: number) => prefer(a, b) - prefer(b, a);
 
-    // Scoring round. Options on the same total are separated by head-to-head results
-    // among themselves, then by how many 5s each got.
+    // Scoring round. Options level on total for a place in the runoff are separated here.
     const groups = new Map<number, number[]>();
     totals.forEach((t, o) => groups.set(t, [...(groups.get(t) ?? []), o]));
     const finalists: number[] = [];
@@ -42,8 +43,8 @@ export function tallyStar(nOptions: number, ballots: number[][]): Tally {
         if (slots === 0) break;
         const group = groups.get(total)!;
         if (group.length <= slots) { finalists.push(...group); continue; }
-        const wins = (o: number) => group.filter(p => p !== o && headToHead(o, p) > 0).length
-            - group.filter(p => p !== o && headToHead(o, p) < 0).length;
+        // Head to head only settles a tie between exactly two; with more, go straight to 5s.
+        const wins = (o: number) => group.length === 2 ? Math.sign(headToHead(o, group.find(p => p !== o)!)) : 0;
         const ranked = [...group].sort((x, y) => wins(y) - wins(x) || fives[y] - fives[x]);
         const same = (x: number, y: number) => wins(x) === wins(y) && fives[x] === fives[y];
         if (same(ranked[slots - 1], ranked[slots])) {

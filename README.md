@@ -29,8 +29,10 @@ Polls never close; the standing is always current.
 ## How the count works
 
 STAR is Score Then Automatic Runoff. Scores are added up, the top two go to a runoff, and
-the runoff winner is whichever of the two more people scored higher. Ties are broken head
-to head, then by number of 5s; if that doesn't settle it, the poll reports a tie.
+the runoff winner is whichever of the two more people scored higher. Ties follow BetterVoting's
+rules: for a place in the runoff, head to head if exactly two are level, then most 5s; in
+the runoff, higher total, then most 5s. Where BetterVoting would then pick at random, this
+bot reports a tie.
 
 ## If the bot goes away
 
