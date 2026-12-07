@@ -69,7 +69,7 @@ for (const [actionId, handle] of [['vote', bot.onVoteClick.bind(bot)], ['add_opt
         try {
             const message = await handle(client as unknown as SlackClient, workspace(context),
                 { channel: body.channel.id, user: body.user.id, trigger_id: body.trigger_id, message: body.message });
-            if (message) await respond({ response_type: 'ephemeral', replace_original: false, text: message });
+            if (message) await respond({ response_type: 'ephemeral', replace_original: false, ...(typeof message === 'string' ? { text: message } : message) });
         } catch (err) {
             console.error(`${actionId} click failed`, (err as any)?.data?.error ?? (err as Error).message);
             await respond({ response_type: 'ephemeral', replace_original: false, text: "Sorry, I couldn't open the form. Try again." });
@@ -77,22 +77,28 @@ for (const [actionId, handle] of [['vote', bot.onVoteClick.bind(bot)], ['add_opt
     });
 }
 
-app.action(/^star\|[0-5]$/, async ({ ack, body, action, client, context }) => {
+// Buttons on a ballot, the private message a person votes in.
+const ballotClick = (body: any, action: any) => ({ user: body.user.id as string, blockId: String(action.block_id ?? ''), value: String(action.value ?? '') });
+app.action(/^star\|[0-5]$/, async ({ ack, body, action, context, respond }) => {
     await ack();
-    if (body.type !== 'block_actions' || !body.view || action.type !== 'button') return;
-    try {
-        await bot.onStarClick(client as unknown as SlackClient, workspace(context),
-            { viewId: body.view.id, where: body.view.private_metadata, blockId: (action as { block_id?: string }).block_id ?? '', value: action.value ?? '' });
-    } catch (err) {
-        console.error('star click failed', (err as any)?.data?.error ?? (err as Error).message);
-    }
+    await bot.onStarClick(workspace(context), ballotClick(body, action), respond as any)
+        .catch(err => console.error('star click failed', (err as any)?.data?.error ?? (err as Error).message));
+});
+app.action('save_vote', async ({ ack, body, action, client, context, respond }) => {
+    await ack();
+    await bot.onVoteSave(client as unknown as SlackClient, workspace(context), ballotClick(body, action), respond as any)
+        .catch(err => console.error('saving a vote failed', (err as any)?.data?.error ?? (err as Error).message));
+});
+app.action('cancel_vote', async ({ ack, respond }) => {
+    await ack();
+    await respond({ delete_original: true }).catch(() => {});
 });
 
-for (const [callbackId, handle] of [['cast_vote', bot.onVoteSubmit.bind(bot)], ['add_option', bot.onAddSubmit.bind(bot)]] as const) {
+for (const [callbackId, handle] of [['add_option', bot.onAddSubmit.bind(bot)]] as const) {
     app.view(callbackId, async ({ ack, body, view, client, context }) => {
         const answer = await handle(client as unknown as SlackClient, workspace(context),
-            { user: body.user.id, where: view.private_metadata, values: view.state.values, viewId: view.id });
-        await (answer ? ack(answer as any) : ack());
+            { user: body.user.id, where: view.private_metadata, values: view.state.values });
+        await (answer ? ack(answer) : ack());
     });
 }
 

@@ -16,9 +16,9 @@ Invite the bot to a channel, then mention it:
 ```
 
 - The bot posts the poll with a **Vote** button and an **Add an option** button.
-- **Vote** opens a form with a row of five stars under each option (and a 0). Tap a star
-  to fill the row up to it, then save. Voting again shows your current scores and
-  replaces them.
+- **Vote** gives you a ballot: a message only you can see, with a row of five stars under
+  each option (and a 0). Tap a star to fill the row up to it, then **Save my vote**.
+  Voting again starts from your current scores and replaces them.
 - The poll message stays short: one line per option with its average as stars, then the
   winner and how the runoff split (prefer one, prefer the other, equal support).
 - A reply in the poll's thread lists every person's score for every option. The bot
@@ -63,9 +63,9 @@ Button clicks and form submissions on its own polls reach it without any permiss
 
 ## Limits
 
-- 30 options, each up to 80 characters.
+- 24 options, each up to 80 characters (a ballot is one Slack message of at most 50 blocks).
 - The ballots must fit in the two buttons, about 4,000 characters. That is roughly 220
-  voters on a 5-option poll and 90 on a 30-option poll. A poll that is full says so and
+  voters on a 5-option poll and 100 on a 24-option poll. A poll that is full says so and
   refuses further voters and options.
 
 ## Try it in one workspace (no public URL needed)
@@ -104,7 +104,8 @@ latest, so two copies of the bot handling the same poll could overwrite each oth
 
 - Options can't be removed or renamed, and a poll can't be closed or deleted.
 - A ballot can be changed but not withdrawn.
-- A form left open while the bot restarts has to be reopened.
+- A form or ballot left open while the bot restarts has to be reopened. An unsaved
+  ballot also disappears if Slack is reloaded.
 - Works only where the bot has been invited. Direct messages aren't supported.
 
 ## Tests

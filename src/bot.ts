@@ -1,13 +1,16 @@
 // What the bot does when Slack tells it something happened: someone mentioned it (start
-// a poll), clicked a button on a poll (open a form), or submitted a form (change the poll).
+// a poll), clicked a button on a poll (hand over a ballot or open a form), or saved a
+// ballot or form (change the poll).
 //
 // The poll message is the record. Every button click hands the bot that message, which
 // is how it learns about a poll it hasn't seen since starting up. From then on it keeps
 // the poll in memory, and every change goes: copy, change, write to Slack, keep.
 
+import { randomUUID } from 'node:crypto';
 import {
     MAX_QUESTION_LENGTH,
-    addOption, addOptionForm, checkNewOptions, fits, parsePollMessage, draftScores, readStarClick, readVoteDraft, renderDetails, renderPoll, setBallot, splitParts, unesc, voteForm, voteNotice,
+    addOption, addOptionForm, checkNewOptions, fits, parsePollMessage, draftScores, readStarClick, readVoteDraft, renderBallot, renderDetails, renderPoll, setBallot, splitParts, unesc,
+    type VoteDraft,
     type Poll,
 } from './poll.ts';
 
@@ -17,33 +20,35 @@ export interface SlackClient {
         postMessage(args: { channel: string; text: string; blocks?: any[]; thread_ts?: string; unfurl_links?: boolean }): Promise<{ ts?: string }>;
         update(args: { channel: string; ts: string; text: string; blocks?: any[] }): Promise<unknown>;
     };
-    views: {
-        open(args: { trigger_id: string; view: any }): Promise<unknown>;
-        update(args: { view_id: string; view: any }): Promise<unknown>;
-    };
+    views: { open(args: { trigger_id: string; view: any }): Promise<unknown> };
 }
 
 export interface Workspace { teamId: string; botUserId: string }
 export interface MentionEvent { channel: string; user: string; text: string; ts: string; thread_ts?: string }
 export interface Click { channel: string; user: string; trigger_id: string; message: any }
-export interface Submission { user: string; where: string; values: any; viewId?: string }
-/** A tap on a star in an open vote form. */
-export interface StarClick { viewId: string; where: string; blockId: string; value: string }
-/** What a form submission answers Slack with: nothing (close the form), errors under fields, or a replacement form. */
-export type FormAnswer = void | { response_action: 'errors'; errors: Record<string, string> } | { response_action: 'update'; view: any };
+export interface Submission { user: string; where: string; values: any }
+/** A button pressed on someone's ballot (the private message they vote in). */
+export interface BallotClick { user: string; blockId: string; value: string }
+/** Replaces or removes the private message a button was pressed on. */
+export type Respond = (message: { replace_original?: boolean; delete_original?: boolean; text?: string; blocks?: any[] }) => Promise<unknown>;
+/** A private message for the person who clicked. */
+export type Reply = string | { text: string; blocks: any[] };
+/** What a form submission answers Slack with: nothing (close the form) or errors under fields. */
+export type FormAnswer = void | { response_action: 'errors'; errors: Record<string, string> };
 
 const copyOf = (poll: Poll): Poll => ({ ...poll, options: [...poll.options], ballots: new Map([...poll.ballots].map(([user, scores]) => [user, [...scores]])) });
 const FULL = 'This poll is full: it can\'t hold any more votes or options.';
-/** Open vote forms remembered at once. Past this the oldest falls back to what its form carries. */
+/** Open ballots remembered at once. Past this the oldest falls back to what its buttons carry. */
 const MAX_DRAFTS = 2000;
 const STALE = 'This form is out of date. Close it and click the button on the poll again.';
+const STALE_BALLOT = 'This ballot is out of date. Press Vote on the poll again.';
 
 export class PollBot {
     private polls = new Map<string, Poll>();
     /** One line of work per poll, so two changes to a poll never overlap. */
     private queues = new Map<string, Promise<unknown>>();
-    /** Scores picked so far in open vote forms, by Slack's id for the form. */
-    private drafts = new Map<string, number[]>();
+    /** The ballot each person has open on each poll: the scores picked so far. */
+    private drafts = new Map<string, VoteDraft>();
     private log: (msg: string, err?: unknown) => void;
 
     constructor(opts: { log?: (msg: string, err?: unknown) => void } = {}) {
@@ -71,19 +76,18 @@ export class PollBot {
     }
 
     /** Applies a change to a copy of the poll, writes it to Slack, and only then keeps it. */
-    private change(slack: SlackClient, ws: Workspace, where: string, fail: (message: string) => FormAnswer,
-        apply: (poll: Poll) => string | null): Promise<FormAnswer> {
+    private change(slack: SlackClient, ws: Workspace, where: string, apply: (poll: Poll) => string | null): Promise<string | null> {
         let at: { c?: string; t?: string };
-        try { at = JSON.parse(where); } catch { return Promise.resolve(fail(STALE)); }
-        if (typeof at?.c !== 'string' || typeof at?.t !== 'string') return Promise.resolve(fail(STALE));
+        try { at = JSON.parse(where); } catch { return Promise.resolve(STALE); }
+        if (typeof at?.c !== 'string' || typeof at?.t !== 'string') return Promise.resolve(STALE);
         const key = this.key(ws, at.c, at.t);
         return this.enqueue(key, async () => {
             const held = this.polls.get(key);
-            if (!held) return fail(STALE);        // the bot restarted while the form was open
+            if (!held) return STALE;        // the bot restarted while the form was open
             const next = copyOf(held);
             const problem = apply(next);
-            if (problem) return fail(problem);
-            if (!fits(next)) return fail(FULL);
+            if (problem) return problem;
+            if (!fits(next)) return FULL;
             try {
                 // The thread reply has to exist before the poll message can point at it.
                 if (next.ballots.size && !next.detailTs) {
@@ -92,7 +96,7 @@ export class PollBot {
                 await slack.chat.update({ channel: next.channel, ts: next.ts, ...renderPoll(next) });
             } catch (err) {
                 this.log('could not update the poll message', err);
-                return fail("Slack wouldn't let me update the poll. Try again in a moment.");
+                return "Slack wouldn't let me update the poll. Try again in a moment.";
             }
             this.polls.set(key, next);
             // The poll message is the record and is already written; the thread reply is a
@@ -101,6 +105,7 @@ export class PollBot {
                 await slack.chat.update({ channel: next.channel, ts: next.detailTs, ...renderDetails(next) })
                     .catch(err => this.log('could not update the scores in the thread', err));
             }
+            return null;
         });
     }
 
@@ -127,36 +132,74 @@ export class PollBot {
 
     // ---- buttons: each returns a message for the person who clicked, if there is one ----
 
-    async onVoteClick(slack: SlackClient, ws: Workspace, click: Click): Promise<string | void> {
+    /** Vote was pressed on a poll: hand the person a ballot, starting from their current scores. */
+    async onVoteClick(_slack: SlackClient, ws: Workspace, click: Click): Promise<Reply | void> {
         const poll = this.pollFromClick(ws, click);
         if (!poll) return "I can't read that poll.";
         if (poll.options.length === 0) return 'There are no options yet. Add one first.';
-        await slack.views.open({ trigger_id: click.trigger_id, view: voteForm(poll, { c: poll.channel, t: poll.ts }, draftScores(poll, poll.ballots.get(click.user))) });
+        const draft: VoteDraft = { c: poll.channel, t: poll.ts, s: draftScores(poll, poll.ballots.get(click.user)), id: randomUUID().slice(0, 8) };
+        this.keepDraft(this.draftKey(ws, draft, click.user), draft);
+        return renderBallot(poll, draft);
+    }
+
+    private draftKey = (ws: Workspace, at: { c: string; t: string }, user: string) => `${this.key(ws, at.c, at.t)}:${user}`;
+
+    private keepDraft(key: string, draft: VoteDraft): void {
+        this.drafts.delete(key);                  // re-added last, so the oldest is first
+        this.drafts.set(key, draft);
+        if (this.drafts.size > MAX_DRAFTS) this.drafts.delete(this.drafts.keys().next().value!);
     }
 
     /**
-     * A star was tapped in an open vote form: redraw the form with that score. Taps can
-     * arrive faster than Slack redraws, each carrying the form as it was, so the scores
-     * picked so far are kept here and redraws for one form go one at a time.
+     * What the person has picked so far. Taps can arrive faster than Slack redraws the
+     * ballot, each carrying the ballot as it was, so what's held here wins over what the
+     * button carried, as long as it is the same opening of the ballot.
      */
-    async onStarClick(slack: SlackClient, ws: Workspace, click: StarClick): Promise<void> {
-        const at = readVoteDraft(click.where);
+    private currentDraft(key: string, carried: VoteDraft): VoteDraft {
+        const held = this.drafts.get(key);
+        return held && held.id === carried.id ? held : carried;
+    }
+
+    /** A star was tapped on a ballot: redraw it with that score. Redraws of one ballot go one at a time. */
+    async onStarClick(ws: Workspace, click: BallotClick, respond: Respond): Promise<void> {
         const tap = readStarClick(click.blockId, click.value);
-        if (!at || !tap) return;
-        const poll = this.polls.get(this.key(ws, at.c, at.t));
-        if (!poll) {                              // the bot restarted while the form was open
-            await slack.views.update({ view_id: click.viewId, view: voteNotice(STALE) });
+        if (!tap) return;
+        const pollKey = this.key(ws, tap.draft.c, tap.draft.t);
+        const poll = this.polls.get(pollKey);
+        if (!poll) {                              // the bot restarted while the ballot was open
+            await respond({ replace_original: true, text: STALE_BALLOT });
             return;
         }
-        const scores = this.drafts.get(click.viewId) ?? at.s;
-        if (tap.index < poll.options.length) scores[tap.index] = tap.score;
-        this.drafts.delete(click.viewId);         // re-added last, so the oldest is first
-        this.drafts.set(click.viewId, scores);
-        if (this.drafts.size > MAX_DRAFTS) this.drafts.delete(this.drafts.keys().next().value!);
-        await this.enqueue(`form:${click.viewId}`, async () => {
-            const now = this.polls.get(this.key(ws, at.c, at.t)) ?? poll;
-            await slack.views.update({ view_id: click.viewId, view: voteForm(now, at, draftScores(now, this.drafts.get(click.viewId) ?? scores)) });
-        }).finally(() => { if (this.queues.size > MAX_DRAFTS) this.queues.delete(`form:${click.viewId}`); });
+        const key = this.draftKey(ws, tap.draft, click.user);
+        const draft = this.currentDraft(key, tap.draft);
+        const scores = draftScores(poll, draft.s);
+        if (tap.index < scores.length) scores[tap.index] = tap.score;
+        this.keepDraft(key, { ...draft, s: scores });
+        await this.enqueue(`ballot:${key}`, async () => {
+            const now = this.polls.get(pollKey) ?? poll;
+            const latest = this.currentDraft(key, { ...draft, s: scores });
+            await respond({ replace_original: true, ...renderBallot(now, { ...latest, s: draftScores(now, latest.s) }) });
+        }).finally(() => this.queues.delete(`ballot:${key}`));
+    }
+
+    /** Save was pressed on a ballot. On a problem the ballot stays, with a note, still holding what was picked. */
+    async onVoteSave(slack: SlackClient, ws: Workspace, click: BallotClick, respond: Respond): Promise<void> {
+        const carried = readVoteDraft(click.value);
+        if (!carried) return;
+        const key = this.draftKey(ws, carried, click.user);
+        const draft = this.currentDraft(key, carried);
+        const problem = await this.change(slack, ws, JSON.stringify({ c: draft.c, t: draft.t }), poll => {
+            setBallot(poll, click.user, new Map(draftScores(poll, draft.s).map((score, i) => [i, score])));
+            return null;
+        });
+        if (!problem) {
+            this.drafts.delete(key);
+            await respond({ delete_original: true });
+            return;
+        }
+        const poll = this.polls.get(this.key(ws, draft.c, draft.t));
+        await respond(poll ? { replace_original: true, ...renderBallot(poll, { ...draft, s: draftScores(poll, draft.s) }, problem) }
+            : { replace_original: true, text: problem === STALE ? STALE_BALLOT : problem });
     }
 
     async onAddClick(slack: SlackClient, ws: Workspace, click: Click): Promise<string | void> {
@@ -167,31 +210,15 @@ export class PollBot {
 
     // ---- forms ----
 
-    async onVoteSubmit(slack: SlackClient, ws: Workspace, form: Submission): Promise<FormAnswer> {
-        const at = readVoteDraft(form.where);
-        if (!at) return { response_action: 'update', view: voteNotice(STALE) };
-        const picked = (form.viewId && this.drafts.get(form.viewId)) || at.s;
-        // On a problem the form comes back with a note, still holding what was picked.
-        const fail = (message: string): FormAnswer => {
-            const poll = this.polls.get(this.key(ws, at.c, at.t));
-            return { response_action: 'update', view: poll ? voteForm(poll, at, draftScores(poll, picked), message) : voteNotice(message) };
-        };
-        const answer = await this.change(slack, ws, form.where, fail, poll => {
-            setBallot(poll, form.user, new Map(draftScores(poll, picked).map((score, i) => [i, score])));
-            return null;
-        });
-        if (!answer && form.viewId) this.drafts.delete(form.viewId);
-        return answer;
-    }
-
-    onAddSubmit(slack: SlackClient, ws: Workspace, form: Submission): Promise<FormAnswer> {
+    async onAddSubmit(slack: SlackClient, ws: Workspace, form: Submission): Promise<FormAnswer> {
         const name = String(form.values?.option?.value?.value ?? '').replace(/\s+/g, ' ').trim();
-        return this.change(slack, ws, form.where, message => ({ response_action: 'errors', errors: { option: message } }), poll => {
+        const problem = await this.change(slack, ws, form.where, poll => {
             if (!name) return 'Type the option to add.';
-            const problem = checkNewOptions([name], poll.options);
-            if (problem) return problem;
+            const bad = checkNewOptions([name], poll.options);
+            if (bad) return bad;
             addOption(poll, name);
             return null;
         });
+        if (problem) return { response_action: 'errors', errors: { option: problem } };
     }
 }

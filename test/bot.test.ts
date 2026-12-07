@@ -191,7 +191,7 @@ test('a poll at its limits fits in Slack messages and reads back intact; past th
     const big = (nOptions: number, nVoters: number): Poll => ({ channel: 'C1', ts: '1.1', creator: 'U0123456789', detailTs: '1.2', question: 'q'.repeat(300),
         options: Array.from({ length: nOptions }, (_, i) => `${i}`.padEnd(80, '&')),
         ballots: new Map(Array.from({ length: nVoters }, (_, v) => [`U${String(v).padStart(10, '0')}`, Array.from({ length: nOptions }, (_, o) => (v + o) % 6)] as [string, number[]])) });
-    for (const [nOptions, nVoters] of [[30, 90], [5, 220], [30, 1], [1, 280]]) {
+    for (const [nOptions, nVoters] of [[24, 100], [5, 220], [24, 1], [1, 280]]) {
         const poll = big(nOptions, nVoters);
         assert.ok(fits(poll), `${nOptions} options, ${nVoters} voters should fit`);
         for (const { blocks } of [renderPoll(poll), renderDetails(poll)]) {
@@ -206,7 +206,7 @@ test('a poll at its limits fits in Slack messages and reads back intact; past th
         assert.deepEqual([reread.options, [...reread.ballots], reread.question, reread.creator, reread.detailTs],
             [poll.options, [...poll.ballots], poll.question, poll.creator, poll.detailTs]);
     }
-    assert.ok(!fits(big(30, 100)));
+    assert.ok(!fits(big(24, 120)));
 
     const { slack, bot, poll } = await lunchPoll();
     for (let v = 0; v < 248; v++) assert.equal(await slack.vote(bot, `U${String(v).padStart(10, '0')}`, poll, { Tacos: 5 }), undefined, `voter ${v}`);
@@ -222,6 +222,24 @@ test('taps faster than Slack redraws all count, and the form is redrawn with eve
     const redraws = await Promise.all([slack.tap(bot, form, 'Tacos', 5), slack.tap(bot, form, 'Pizza', 3), slack.tap(bot, form, 'Tacos', 4)]);
     assert.deepEqual(slack.formShows(redraws.at(-1)), { Tacos: '4', Pizza: '3', Salad: '0' });
     assert.equal(slack.details(poll), '');                            // nothing saved until submitted
-    assert.equal(await slack.submit(bot, 'UANA', form), undefined);  // submitted with the stale copy
+    assert.equal(await slack.submit(bot, 'UANA', form), undefined);  // saved from the stale copy
     assert.match(slack.details(poll), /<@UANA>: Tacos 4 · Pizza 3 · Salad 0/);
+});
+
+test('a ballot fits in one Slack message at the option limit, and an old ballot does not pick up a newer one\'s taps', async () => {
+    const slack = fakeSlack(ws);
+    const bot = newBot();
+    await slack.mention(bot, 'UANA', `Big? | ${Array.from({ length: 24 }, (_, i) => `Option number ${i} ${'x'.repeat(60)}`).join(' | ')}`);
+    const poll = slack.polls()[0].ts;
+    const first = (await slack.click(bot, 'UANA', poll, 'vote')).form;
+    assert.ok(first.blocks.length <= 50, `${first.blocks.length} blocks`);
+    for (const b of first.blocks) for (const e of b.elements ?? []) assert.ok((e.value ?? '').length <= 2000);
+
+    const { slack: s2, bot: b2, poll: lunch } = await lunchPoll();
+    const old = (await s2.click(b2, 'UANA', lunch, 'vote')).form;
+    const oldTapped = await s2.tap(b2, old, 'Tacos', 2);
+    const fresh = (await s2.click(b2, 'UANA', lunch, 'vote')).form;      // opened again; the old one is still on screen
+    await s2.tap(b2, fresh, 'Pizza', 5);
+    await s2.submit(b2, 'UANA', oldTapped);                               // saves what the old ballot shows
+    assert.match(s2.details(lunch), /<@UANA>: Tacos 2 · Pizza 0 · Salad 0/);
 });

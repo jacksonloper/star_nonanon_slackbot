@@ -13,7 +13,8 @@
 
 import { tallyStar, type Tally } from './star.ts';
 
-export const MAX_OPTIONS = 30;
+/** A ballot message has two blocks per option, and Slack allows 50 blocks in a message. */
+export const MAX_OPTIONS = 24;
 export const MAX_OPTION_LENGTH = 80;
 export const MAX_QUESTION_LENGTH = 300;
 /** A button's value holds 2,000 characters, and there are two buttons. */
@@ -178,63 +179,65 @@ export function checkNewOptions(adding: string[], existing: string[]): string | 
 const plain = (text: string) => ({ type: 'plain_text' as const, text, emoji: true });
 
 /** `where` travels with the form so the submission knows which poll it is for. */
-/** Where a vote form belongs and the scores picked in it so far. Travels in the form itself. */
-export interface VoteDraft { c: string; t: string; s: number[] }
+/** A ballot being filled in: which poll, the scores picked so far, and which opening of the ballot it is. */
+export interface VoteDraft { c: string; t: string; s: number[]; id: string }
 
 const isScore = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 5;
 
-/** The scores a form starts from or carries: one per option, 0 where there is none. */
+/** One score per option, 0 where there is none or it isn't a score. */
 export const draftScores = (poll: Poll, from: unknown): number[] =>
     poll.options.map((_, i) => { const n = Array.isArray(from) ? from[i] : undefined; return isScore(n) ? n : 0; });
 
 /**
- * The vote form: under each option a row of buttons, 0 then five stars. Tapping a star
- * fills the row up to it; nothing is saved until the form is submitted.
+ * The ballot: a message only the voter sees. Under each option a row of buttons, 0 then
+ * five stars; tapping a star fills the row up to it. Nothing is saved until Save is
+ * pressed. Every button carries the whole draft, because Slack doesn't hand the bot a
+ * private message's contents when a button on it is clicked.
  */
-export function voteForm(poll: Poll, at: { c: string; t: string }, scores: number[], note?: string) {
-    const draft: VoteDraft = { c: at.c, t: at.t, s: scores };
+export function renderBallot(poll: Poll, draft: VoteDraft, note?: string) {
+    const carried = JSON.stringify({ c: draft.c, t: draft.t, s: draft.s.join(''), id: draft.id });
     return {
-        type: 'modal' as const, callback_id: 'cast_vote', private_metadata: JSON.stringify(draft),
-        title: plain('Vote'), submit: plain('Save my vote'), close: plain('Cancel'),
+        text: `Your ballot for: ${esc(poll.question)}`,
         blocks: [
-            ...(note ? [{ type: 'section', text: { type: 'mrkdwn', text: `:warning: ${esc(note)}` } }] : []),
-            { type: 'section', text: { type: 'mrkdwn', text: `*${esc(poll.question)}*\nTap a star to score each option, or 0 for none. You can give the same score to more than one, and change your vote any time. Your scores will be shown in the poll's thread.` } },
+            { type: 'section', text: { type: 'mrkdwn', text: `${note ? `:warning: ${esc(note)}\n` : ''}*Your ballot: ${esc(poll.question)}*\nTap a star to score each option, or 0 for none. Nothing counts until you save.` } },
             ...poll.options.flatMap((o, i) => [
                 { type: 'section', block_id: `name|${i}`, text: plain(o) },
                 {
                     type: 'actions', block_id: `score|${i}`,
                     elements: [0, 1, 2, 3, 4, 5].map(n => ({
-                        type: 'button', action_id: `star|${n}`, value: String(n),
-                        text: plain(n === 0 ? '0' : n <= scores[i] ? ':star:' : '☆'),
+                        type: 'button', action_id: `star|${n}`, value: `${n}${carried}`,
+                        text: plain(n === 0 ? '0' : n <= draft.s[i] ? ':star:' : '☆'),
                         accessibility_label: `Score ${n} for ${o}`.slice(0, 75),
                     })),
                 },
             ]),
+            {
+                type: 'actions', block_id: 'ballot',
+                elements: [
+                    { type: 'button', action_id: 'save_vote', style: 'primary', text: plain('Save my vote'), value: carried },
+                    { type: 'button', action_id: 'cancel_vote', text: plain('Cancel') },
+                ],
+            },
         ],
     };
 }
 
-/** What replaces a vote form that can't be used any more. */
-export function voteNotice(message: string) {
-    return {
-        type: 'modal' as const, title: plain('Vote'), close: plain('Close'),
-        blocks: [{ type: 'section', text: { type: 'mrkdwn', text: esc(message) } }],
-    };
-}
-
-/** Reads what a vote form carries. Null if it isn't one of ours. */
-export function readVoteDraft(metadata: unknown): VoteDraft | null {
+/** Reads the draft a ballot button carries. Null if it isn't one of ours. */
+export function readVoteDraft(carried: unknown): VoteDraft | null {
     try {
-        const d = JSON.parse(String(metadata));
-        return typeof d?.c === 'string' && typeof d?.t === 'string' ? { c: d.c, t: d.t, s: Array.isArray(d.s) ? d.s : [] } : null;
+        const d = JSON.parse(String(carried));
+        if (typeof d?.c !== 'string' || typeof d?.t !== 'string' || typeof d?.s !== 'string' || typeof d?.id !== 'string') return null;
+        return { c: d.c, t: d.t, s: [...d.s].map(Number), id: d.id };
     } catch { return null; }
 }
 
-/** A star button's option number and score. Null if either is out of range. */
-export function readStarClick(blockId: unknown, value: unknown): { index: number; score: number } | null {
+/** A star button: which option, which score, and the draft it carried. Null if anything is off. */
+export function readStarClick(blockId: unknown, value: unknown): { index: number; score: number; draft: VoteDraft } | null {
     const index = /^score\|(\d+)$/.exec(String(blockId))?.[1];
-    const score = Number(value);
-    return index !== undefined && value !== undefined && value !== null && value !== '' && isScore(score) ? { index: Number(index), score } : null;
+    const text = String(value ?? '');
+    const score = Number(text[0]);
+    const draft = readVoteDraft(text.slice(1));
+    return index !== undefined && text.length > 1 && isScore(score) && draft ? { index: Number(index), score, draft } : null;
 }
 
 export function addOptionForm(poll: Poll, where: string) {

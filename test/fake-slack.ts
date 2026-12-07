@@ -11,9 +11,7 @@ export function fakeSlack(ws: Workspace, channel = 'C1') {
     const calls: string[] = [];
     let clock = 1000;
     let openForm: any = null;
-    /** The latest redraw of each open form, by its id. */
-    const redrawn = new Map<string, any>();
-    const starRows = (form: any) => form.blocks.filter((b: any) => b.type === 'actions').map((b: any) =>
+    const starRows = (form: any) => (form.blocks ?? []).filter((b: any) => b.type === 'actions' && b.block_id.startsWith('score|')).map((b: any) =>
         ({ blockId: b.block_id as string, label: form.blocks.find((n: any) => n.block_id === b.block_id.replace('score', 'name')).text.text as string, stars: b.elements.filter((e: any) => e.text.text === ':star:').length }));
     const quirks = { failUpdates: false };
     const put = (m: Omit<Message, 'ts'>): Message => {
@@ -32,10 +30,7 @@ export function fakeSlack(ws: Workspace, channel = 'C1') {
                 return {};
             },
         },
-        views: {
-            open: async (a) => { calls.push('views.open'); openForm = { ...JSON.parse(JSON.stringify(a.view)), id: `V${++clock}` }; return {}; },
-            update: async (a) => { calls.push('views.update'); redrawn.set(a.view_id, { ...JSON.parse(JSON.stringify(a.view)), id: a.view_id }); return {}; },
-        },
+        views: { open: async (a) => { calls.push('views.open'); openForm = JSON.parse(JSON.stringify(a.view)); return {}; } },
     };
     const wire = (m: Message) => JSON.parse(JSON.stringify(m));
     const valuesOf = (form: any, changes: Record<string, string | number>) => {
@@ -61,29 +56,42 @@ export function fakeSlack(ws: Workspace, channel = 'C1') {
             await bot.onMention(client, ws, { channel, user, text: sent, ts: m.ts, thread_ts });
             return m.ts;
         },
-        /** Clicks a button on a poll. Returns the form that opened, or the bot's private reply. */
+        /** Clicks a button on a poll. Returns the form or ballot that opened, or the bot's private reply. */
         async click(bot: PollBot, user: string, ts: string, button: 'vote' | 'add_option'): Promise<{ form?: any; reply?: string }> {
             openForm = null;
             const click = { channel, user, trigger_id: 'trig', message: wire(messages.get(ts)!) };
             const reply = await (button === 'vote' ? bot.onVoteClick(client, ws, click) : bot.onAddClick(client, ws, click));
+            if (reply && typeof reply !== 'string') return { form: { ...JSON.parse(JSON.stringify(reply)), user } };   // a ballot
             return { form: openForm ?? undefined, reply: reply ?? undefined };
         },
-        /** Taps a star in an open vote form. Returns the form as redrawn. */
-        async tap(bot: PollBot, form: any, label: string, score: number): Promise<any> {
-            const row = starRows(form).find((r: any) => r.label === label);
-            if (!row) throw new Error(`the form has no option "${label}"`);
-            await bot.onStarClick(client, ws, { viewId: form.id, where: form.private_metadata, blockId: row.blockId, value: String(score) });
-            return redrawn.get(form.id);
+        /** Taps a star on a ballot. Returns the ballot as redrawn. */
+        async tap(bot: PollBot, ballot: any, label: string, score: number): Promise<any> {
+            const row = starRows(ballot).find((r: any) => r.label === label);
+            if (!row) throw new Error(`the ballot has no option "${label}"`);
+            const button = ballot.blocks.find((b: any) => b.block_id === row.blockId).elements[score];
+            let shown: any;
+            await bot.onStarClick(ws, { user: ballot.user, blockId: row.blockId, value: button.value }, async (m) => { shown = { ...JSON.parse(JSON.stringify(m)), user: ballot.user }; });
+            return shown;
         },
-        /** Submits a form, changing the fields named (by their label) and leaving the rest as shown. */
-        async submit(bot: PollBot, user: string, form: any, changes: Record<string, string | number> = {}): Promise<FormAnswer> {
-            if (form.callback_id !== 'cast_vote') return bot.onAddSubmit(client, ws, { user, where: form.private_metadata, values: valuesOf(form, changes) });
+        /**
+         * Submits a form or ballot, changing the fields named (by their label) and leaving the
+         * rest as shown. A ballot answers with nothing when it was saved and removed, or with
+         * what replaced it.
+         */
+        async submit(bot: PollBot, user: string, form: any, changes: Record<string, string | number> = {}): Promise<any> {
+            if (form.callback_id) return bot.onAddSubmit(client, ws, { user, where: form.private_metadata, values: valuesOf(form, changes) });
             let shown = form;
-            for (const [label, score] of Object.entries(changes)) shown = await this.tap(bot, shown, label, Number(score));
-            return bot.onVoteSubmit(client, ws, { user, where: shown.private_metadata ?? form.private_metadata, values: {}, viewId: form.id });
+            for (const [label, score] of Object.entries(changes)) {
+                shown = await this.tap(bot, shown, label, Number(score));
+                if (!shown.blocks) return shown;      // the ballot was replaced by a notice
+            }
+            const save = shown.blocks.find((b: any) => b.block_id === 'ballot').elements[0];
+            let answer: any;
+            await bot.onVoteSave(client, ws, { user, blockId: 'ballot', value: save.value }, async (m) => { answer = m.delete_original ? undefined : m; });
+            return answer;
         },
         /** Click Vote, fill in, submit. */
-        async vote(bot: PollBot, user: string, ts: string, scores: Record<string, number>): Promise<FormAnswer> {
+        async vote(bot: PollBot, user: string, ts: string, scores: Record<string, number>): Promise<any> {
             const { form } = await this.click(bot, user, ts, 'vote');
             return this.submit(bot, user, form, scores);
         },
