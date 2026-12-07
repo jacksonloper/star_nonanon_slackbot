@@ -1,10 +1,11 @@
 # star_nonanon_slackbot
 
-STAR Voting polls in Slack for everyday questions like "where for lunch?". The poll is a
-thread, and the votes are emoji reactions, so everything about a poll lives in Slack
-itself: who voted, what they scored, and every option. The bot only counts.
+STAR Voting polls in Slack for everyday questions like "where for lunch?". Everyone's
+scores are shown on the poll, anyone can add an option, and votes can be changed. The poll
+message is the only record: the bot keeps no database of polls or votes.
 
-**Status: first draft.** Tested against a pretend Slack. Not yet run in a real workspace.
+**Status: first draft, `buttons` branch.** Tested against a pretend Slack. The `main`
+branch holds an earlier design where votes were emoji reactions in a thread.
 
 ## Using it
 
@@ -14,16 +15,14 @@ Invite the bot to a channel, then mention it:
 @STAR Poll Where for lunch? | Tacos | Pizza | Salad
 ```
 
-- The bot posts the poll, with each option as a reply in the thread and the numbers 1 to 5
-  under each one.
-- **Vote** by clicking a number under each option. No click counts as 0. Click again to
-  take it back. If you click two numbers on one option, the higher counts.
-- **Add an option** by replying in the thread with `@STAR Poll Thai place`.
-- The poll message shows the current winner, the runoff, and each option's total.
-- `@STAR Poll recount` in the thread makes the bot reread everything.
+- The bot posts the poll with a **Vote** button and an **Add an option** button.
+- **Vote** opens a form with a score from 0 to 5 for each option. Voting again shows your
+  current scores and replaces them.
+- The poll message shows who is winning, the runoff, each option's total, and every
+  person's score for every option.
+- An option added after you voted counts as 0 on your ballot until you vote again.
 
-Votes are not secret: anyone can hover a reaction to see who clicked it. Polls never
-close; the standing is always current.
+Polls never close; the standing is always current.
 
 ## How the count works
 
@@ -33,10 +32,9 @@ to head, then by number of 5s; if that doesn't settle it, the poll reports a tie
 
 ## If the bot goes away
 
-Nothing is lost. Voting, changing votes and reading the poll all keep working, because
-they are ordinary Slack reactions and messages. Two things stop until it is back: the
-standing on the poll message stops updating, and new options can't be added. When it
-returns, the next vote on a poll (or `recount`) rebuilds the count from Slack.
+The poll stays readable in Slack, with every score and the last standing. Voting, changing
+a vote and adding options stop until the bot is back. When it returns, the first button
+click on a poll hands the bot that poll's message, and it carries on from there.
 
 ## What it stores
 
@@ -47,13 +45,16 @@ one SQLite file holding the token Slack issued to each workspace at install.
 
 | Permission | Why |
 |---|---|
-| `app_mentions:read` | Hear messages that mention it. It sees no other messages. |
+| `app_mentions:read` | Hear messages that mention it, to start a poll. It sees no other messages. |
 | `chat:write` | Post the poll and edit its own poll message. |
-| `reactions:read` | Hear reactions in channels it has been invited to, and read the reactions on its own option messages. |
-| `reactions:write` | Put the numbers under each option. |
 
-It cannot read channel history. Note that `reactions:read` does let an app look up any
-one message it knows the id of; this bot only ever looks up messages it posted.
+Button clicks and form submissions on its own polls reach it without any permission.
+
+## Limits
+
+- 40 options, each up to 80 characters.
+- 120 voters per poll. Every score is text in the poll message, and Slack caps how much a
+  message can hold.
 
 ## Try it in one workspace (no public URL needed)
 
@@ -76,25 +77,22 @@ Run it at a public HTTPS address with `SLACK_SIGNING_SECRET`, `SLACK_CLIENT_ID`,
 the Slack app from [manifest.yml](manifest.yml). Workspaces install at
 `https://YOUR-HOST/slack/install`. This path is untested.
 
+It must run as a single process. The bot treats its in-memory copy of a poll as the
+latest, so two copies of the bot handling the same poll could overwrite each other's votes.
+
 ## Things to find out in a real workspace
 
-These come from Slack's docs or from guesses, and the pretend Slack assumes they hold:
-
-- Slack returns a message's `blocks` (including block ids) and `thread_ts` when the bot
-  looks up reactions on its own message. The rebuild after a restart depends on it.
-- That lookup works on a message with no reactions, such as the poll message.
-- With the `full` option, Slack lists everyone who reacted. Its docs say the list "might
-  not always contain all users". The poll shows a warning when the list is short.
-- Adding five reactions to each of many options stays within Slack's rate limits. The
-  Slack library waits and retries when told to slow down, so a big poll may fill in slowly.
+- A button click hands the bot the message's full layout, including block ids and the
+  text of each block exactly as the bot wrote it. Rebuilding after a restart depends on it.
+- Editing a message to add someone's name as a mention doesn't notify them.
+- Slack accepts a poll message at the size limits above.
 
 ## Known gaps
 
 - Options can't be removed or renamed, and a poll can't be closed or deleted.
+- A ballot can be changed but not withdrawn.
+- A form left open while the bot restarts has to be reopened.
 - Works only where the bot has been invited. Direct messages aren't supported.
-- A reaction made while the bot was down is only counted once something prompts a recount
-  of that poll.
-- No slash command; starting a poll is by mention only, to keep permissions small.
 
 ## Tests
 

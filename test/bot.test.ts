@@ -1,172 +1,168 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PollBot } from '../src/bot.ts';
+import { MAX_VOTERS, parsePollMessage, renderPoll } from '../src/poll.ts';
 import { fakeSlack } from './fake-slack.ts';
 
 const ws = { teamId: 'T1', botUserId: 'UBOT' };
-const newBot = (errors: string[] = []) => new PollBot({ recountDelayMs: 0, seedGapMs: 0, log: (m, e) => errors.push(`${m}: ${(e as any)?.message ?? e}`) });
+const newBot = (errors: string[] = []) => new PollBot({ log: (m, e) => errors.push(`${m}: ${(e as any)?.message ?? e}`) });
 
 async function lunchPoll() {
     const errors: string[] = [];
     const slack = fakeSlack(ws);
     const bot = newBot(errors);
     await slack.mention(bot, 'UANA', 'Where for lunch? | Tacos | Pizza | Salad');
-    const poll = slack.polls()[0].ts;
-    const opt = (name: string) => slack.option(poll, name);
-    return { slack, bot, poll, opt, errors };
+    return { slack, bot, poll: slack.polls()[0].ts, errors };
 }
 
-test('a mention starts a poll: a message, one reply per option, numbers under each', async () => {
+test('a mention starts a poll: one message with the options and two buttons', async () => {
     const { slack, poll, errors } = await lunchPoll();
     assert.equal(slack.polls().length, 1);
-    const options = slack.replies(poll).filter(m => m.user === 'UBOT');
-    assert.deepEqual(options.map(m => m.text), ['Tacos', 'Pizza', 'Salad']);
-    for (const o of options) assert.deepEqual([...o.reactions.keys()], ['one', 'two', 'three', 'four', 'five']);
     const shown = slack.shown(poll);
-    assert.match(shown, /\*Where for lunch\?\*/);
-    assert.match(shown, /No votes yet/);
-    assert.match(shown, /poll by <@UANA>/);
+    for (const expected of ['*Where for lunch?*', 'No votes yet', '*Tacos*', '*Pizza*', '*Salad*', 'Vote | Add an option', 'poll by <@UANA>']) {
+        assert.ok(shown.includes(expected), expected);
+    }
     assert.deepEqual(errors, []);
 });
 
-test("votes are reactions: the bot's own don't count, the higher of two wins, and taking one back works", async () => {
-    const { slack, bot, poll, opt } = await lunchPoll();
-    await slack.react(bot, 'UANA', opt('Tacos'), 'five');
+test('voting: scores are recorded per person and shown on the poll', async () => {
+    const { slack, bot, poll, errors } = await lunchPoll();
+    assert.equal(await slack.vote(bot, 'UANA', poll, { Tacos: 5 }), undefined);
     assert.match(slack.shown(poll), /\*Tacos\* is winning\. 1 person has voted/);
-    assert.match(slack.shown(poll), /Tacos\*: 5 points, average 5\.0/);
+    assert.match(slack.shown(poll), /\*Tacos\*\n5 points · average 5\.0\n<@UANA> 5/);
+    assert.match(slack.shown(poll), /\*Salad\*\n0 points · average 0\.0\n<@UANA> 0/);
 
-    await slack.react(bot, 'URAJ', opt('Pizza'), 'five');
-    await slack.react(bot, 'URAJ', opt('Tacos'), 'two');
-    await slack.react(bot, 'UMEI', opt('Pizza'), 'four');
-    await slack.react(bot, 'UMEI', opt('Tacos'), 'three');
-    // Tacos 5+2+3 = 10, Pizza 0+5+4 = 9, but two of three prefer Pizza
+    await slack.vote(bot, 'URAJ', poll, { Tacos: 2, Pizza: 5 });
+    await slack.vote(bot, 'UMEI', poll, { Tacos: 3, Pizza: 4 });
+    // Tacos 10, Pizza 9, but two of three prefer Pizza
     assert.match(slack.shown(poll), /\*Pizza\* is winning\. 3 people have voted/);
-    assert.match(slack.shown(poll), /Runoff: 1 prefer Tacos, 2 prefer Pizza, 0 have no preference|Runoff: 2 prefer Pizza, 1 prefer Tacos, 0 have no preference/);
-    assert.match(slack.shown(poll), /Salad\*: 0 points/);
-
-    // Mei also clicks 5 on Tacos without removing her 3: the 5 counts
-    await slack.react(bot, 'UMEI', opt('Tacos'), 'five');
-    assert.match(slack.shown(poll), /Tacos\*: 12 points/);
-    assert.match(slack.shown(poll), /\*Tacos\* is winning/);
-    // and takes it back
-    await slack.react(bot, 'UMEI', opt('Tacos'), 'five', true);
-    assert.match(slack.shown(poll), /Tacos\*: 10 points/);
-    assert.match(slack.shown(poll), /\*Pizza\* is winning/);
-});
-
-test('reactions that are not votes are ignored without touching Slack', async () => {
-    const { slack, bot, poll, opt } = await lunchPoll();
-    const someonesMessage = await slack.mention(bot, 'URAJ', '', undefined);    // also: an empty mention gets help
-    assert.match(slack.replies(someonesMessage)[0].text, /To start a poll/);
-    const before = slack.calls.length;
-    await slack.react(bot, 'URAJ', opt('Tacos'), 'thumbsup');          // not a number
-    await slack.react(bot, 'URAJ', someonesMessage, 'five');           // not the bot's message
-    await bot.onReaction(slack.client, ws, { user: 'UBOT', reaction: 'five', item_user: 'UBOT', item: { type: 'message', channel: 'C1', ts: opt('Tacos') } });
-    assert.equal(slack.calls.length, before);
-    // a number on the poll message itself, or on the bot's help reply, reads Slack but changes nothing
-    await slack.react(bot, 'URAJ', poll, 'five');
-    await slack.react(bot, 'URAJ', slack.replies(someonesMessage)[0].ts, 'five');
-    assert.match(slack.shown(poll), /No votes yet/);
-});
-
-test('anyone can add an option in the thread, and then vote on it', async () => {
-    const { slack, bot, poll, opt, errors } = await lunchPoll();
-    await slack.mention(bot, 'URAJ', 'Thai place', poll);
-    assert.match(slack.shown(poll), /• \*Thai place\*/);
-    assert.deepEqual([...slack.messages.get(opt('Thai place'))!.reactions.keys()], ['one', 'two', 'three', 'four', 'five']);
-    await slack.react(bot, 'UMEI', opt('Thai place'), 'four');
-    assert.match(slack.shown(poll), /\*Thai place\* is winning/);
-
-    const replies = () => slack.replies(poll).filter(m => m.user === 'UBOT').map(m => m.text);
-    await slack.mention(bot, 'UMEI', 'thai PLACE', poll);
-    assert.match(replies().at(-1)!, /already an option/);
-    await slack.mention(bot, 'UMEI', '', poll);
-    assert.match(replies().at(-1)!, /To add an option/);
-    assert.equal(replies().filter(t => t === 'Thai place').length, 1);
+    assert.match(slack.shown(poll), /Runoff: 1 prefer Tacos, 2 prefer Pizza, 0 have no preference/);
+    assert.match(slack.shown(poll), /\*Tacos\*\n10 points · average 3\.3\n<@UANA> 5 · <@UMEI> 3 · <@URAJ> 2/);
+    assert.match(slack.shown(poll), /Vote or change your vote/);
     assert.deepEqual(errors, []);
 });
 
-test('a poll can start with no options and be filled in by the thread', async () => {
+test('changing a vote: the form shows your current scores, and saving replaces them', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    await slack.vote(bot, 'UANA', poll, { Tacos: 5, Pizza: 1 });
+    await slack.vote(bot, 'URAJ', poll, { Pizza: 4 });
+
+    const { form } = await slack.click(bot, 'UANA', poll, 'vote');
+    assert.deepEqual(slack.formShows(form), { Tacos: '5', Pizza: '1', Salad: '0' });
+    await slack.submit(bot, 'UANA', form, { Tacos: 0 });
+    assert.match(slack.shown(poll), /\*Tacos\*\n0 points/);
+    assert.match(slack.shown(poll), /\*Pizza\*\n5 points · average 2\.5\n<@URAJ> 4 · <@UANA> 1/);
+    assert.match(slack.shown(poll), /2 people have voted/);       // still one ballot each
+    // someone who hasn't voted sees zeros
+    assert.deepEqual(slack.formShows((await slack.click(bot, 'UMEI', poll, 'vote')).form), { Tacos: '0', Pizza: '0', Salad: '0' });
+});
+
+test('anyone can add an option; earlier voters count as 0 on it until they vote again', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    await slack.vote(bot, 'UANA', poll, { Tacos: 3 });
+    assert.equal(await slack.addOption(bot, 'URAJ', poll, '  Thai   place '), undefined);
+    assert.match(slack.shown(poll), /\*Thai place\*\n0 points · average 0\.0(\n|$)/);
+    await slack.vote(bot, 'URAJ', poll, { 'Thai place': 5 });
+    assert.match(slack.shown(poll), /\*Thai place\* is winning/);
+    assert.deepEqual(slack.formShows((await slack.click(bot, 'UANA', poll, 'vote')).form), { Tacos: '3', Pizza: '0', Salad: '0', 'Thai place': '0' });
+
+    assert.match(JSON.stringify(await slack.addOption(bot, 'UMEI', poll, 'thai PLACE')), /already an option/);
+    assert.match(JSON.stringify(await slack.addOption(bot, 'UMEI', poll, '   ')), /Type the option/);
+    assert.equal(slack.shown(poll).match(/Thai place\*\n/g)!.length, 1);
+});
+
+test('a poll can start with no options', async () => {
     const slack = fakeSlack(ws);
     const bot = newBot();
     await slack.mention(bot, 'UANA', 'What should we name the printer?');
     const poll = slack.polls()[0].ts;
     assert.match(slack.shown(poll), /No options yet/);
-    await slack.mention(bot, 'URAJ', 'Printy | Jam Session', poll);
-    await slack.react(bot, 'UANA', slack.option(poll, 'Jam Session'), 'five');
+    assert.ok(!slack.shown(poll).includes('Vote'));
+    await slack.addOption(bot, 'URAJ', poll, 'Jam Session');
+    await slack.vote(bot, 'UANA', poll, { 'Jam Session': 4 });
     assert.match(slack.shown(poll), /\*Jam Session\* is winning/);
 });
 
-test('after a restart the poll is rebuilt from Slack alone', async () => {
-    const { slack, bot, poll, opt } = await lunchPoll();
-    await slack.mention(bot, 'URAJ', 'Soup & <salad>', poll);
-    await slack.react(bot, 'UANA', opt('Tacos'), 'five');
-    await slack.react(bot, 'URAJ', opt('Pizza'), 'three');
+test('after a restart, the next click rebuilds the poll from its message', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    await slack.addOption(bot, 'URAJ', poll, 'Soup & <salad> *special*');
+    await slack.vote(bot, 'UANA', poll, { Tacos: 5, Pizza: 2 });
+    await slack.vote(bot, 'URAJ', poll, { Pizza: 5, 'Soup & <salad> *special*': 3 });
     const before = slack.shown(poll);
 
-    // A new process that knows nothing. Votes arrive while it was away, then one event.
     const restarted = newBot();
-    slack.messages.get(opt('Pizza'))!.reactions.set('five', ['UBOT', 'UMEI', 'UZOE']);
-    await slack.react(restarted, 'UZOE', opt('Salad'), 'one');
-    const after = slack.shown(poll);
-    assert.match(after, /4 people have voted/);
-    assert.match(after, /Pizza\*: 13 points/);       // Raj's 3 and the two 5s cast while it was away
-    assert.match(after, /• \*Soup &amp; &lt;salad&gt;\*/);
-    assert.match(after, /poll by <@UANA>/);
-    assert.notEqual(after, before);
-
-    // adding an option after a restart keeps the earlier ones
-    const again = newBot();
-    await slack.mention(again, 'UMEI', 'Ramen', poll);
-    for (const name of ['Tacos', 'Pizza', 'Salad', 'Soup &amp; &lt;salad&gt;', 'Ramen']) assert.ok(slack.shown(poll).includes(`• *${name}*`), name);
-    assert.match(slack.shown(poll), /Pizza\*: 13 points/);
+    // Ana's form shows what she voted before the restart
+    const { form } = await slack.click(restarted, 'UANA', poll, 'vote');
+    assert.deepEqual(slack.formShows(form), { Tacos: '5', Pizza: '2', Salad: '0', 'Soup & <salad> *special*': '0' });
+    await slack.submit(restarted, 'UANA', form);            // saved unchanged
+    assert.equal(slack.shown(poll), before);
+    await slack.vote(restarted, 'UMEI', poll, { Salad: 5 });
+    assert.match(slack.shown(poll), /3 people have voted/);
+    assert.match(slack.shown(poll), /\*Pizza\*\n7 points · average 2\.3\n<@URAJ> 5 · <@UANA> 2 · <@UMEI> 0/);
+    assert.match(slack.shown(poll), /poll by <@UANA>/);
 });
 
-test('"recount" in the thread rereads everything', async () => {
-    const { slack, bot, poll, opt } = await lunchPoll();
-    await slack.react(bot, 'UANA', opt('Tacos'), 'five');
-    slack.messages.get(opt('Salad'))!.reactions.set('five', ['UBOT', 'UMEI', 'UZOE']);   // no event reached the bot
-    assert.match(slack.shown(poll), /1 person has voted/);
-    await slack.mention(bot, 'UANA', 'recount', poll);
-    assert.match(slack.shown(poll), /\*Salad\* is winning\. 3 people have voted/);
+test('a form left open across a restart is refused, not applied to nothing', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    const { form } = await slack.click(bot, 'UANA', poll, 'vote');
+    const answer = await slack.submit(newBot(), 'UANA', form, { Tacos: 5 });
+    assert.match(JSON.stringify(answer), /out of date/);
+    assert.match(slack.shown(poll), /No votes yet/);
 });
 
-test("a thread that isn't a poll gets an explanation, not a poll", async () => {
+test('two people with the form open at once both get counted', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    const ana = (await slack.click(bot, 'UANA', poll, 'vote')).form;
+    const raj = (await slack.click(bot, 'URAJ', poll, 'vote')).form;
+    await Promise.all([slack.submit(bot, 'UANA', ana, { Tacos: 5 }), slack.submit(bot, 'URAJ', raj, { Pizza: 5 })]);
+    assert.match(slack.shown(poll), /2 people have voted/);
+    assert.match(slack.shown(poll), /<@UANA> 5 · <@URAJ> 0/);
+    assert.match(slack.shown(poll), /<@URAJ> 5 · <@UANA> 0/);
+});
+
+test("when Slack refuses the update, the vote isn't kept and the person is told", async () => {
+    const { slack, bot, poll, errors } = await lunchPoll();
+    await slack.vote(bot, 'UANA', poll, { Tacos: 5 });
+    slack.quirks.failUpdates = true;
+    assert.match(JSON.stringify(await slack.vote(bot, 'URAJ', poll, { Pizza: 5 })), /Try again/);
+    slack.quirks.failUpdates = false;
+    await slack.vote(bot, 'UMEI', poll, { Salad: 1 });
+    assert.match(slack.shown(poll), /2 people have voted/);
+    assert.ok(!slack.shown(poll).includes('URAJ'));
+    assert.equal(errors.length, 1);
+});
+
+test('mentions that are not poll requests get an explanation', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    await slack.mention(bot, 'URAJ', '');
+    assert.match(slack.botReplies().at(-1)!, /To start a poll/);
+    await slack.mention(bot, 'URAJ', 'Thai place', poll);
+    assert.match(slack.botReplies().at(-1)!, /use the buttons/);
+    assert.equal(slack.polls().length, 1);
+});
+
+test('user text cannot inject Slack markup or fake ballots', async () => {
     const slack = fakeSlack(ws);
     const bot = newBot();
-    const chat = await slack.mention(bot, 'UANA', '');
-    await slack.mention(bot, 'URAJ', 'Tacos', chat);
-    assert.match(slack.replies(chat).filter(m => m.user === 'UBOT').at(-1)!.text, /isn't one of my polls/);
-    assert.equal(slack.polls().length, 0);
-});
-
-test('the poll says so when Slack lists fewer people than reacted', async () => {
-    const { slack, bot, poll, opt } = await lunchPoll();
-    slack.messages.get(opt('Tacos'))!.reactions.set('five', ['UBOT', 'U1', 'U2', 'U3', 'U4']);
-    slack.quirks.truncateUsersTo = 3;
-    await slack.react(bot, 'U5', opt('Tacos'), 'four');
-    assert.match(slack.shown(poll), /may be missing votes/);
-});
-
-test('user text cannot inject Slack markup into the poll', async () => {
-    const slack = fakeSlack(ws);
-    const bot = newBot();
-    await slack.mention(bot, 'UANA', 'Lunch <!channel>? | <!here> & co');
-    const shown = slack.shown(slack.polls()[0].ts);
-    assert.ok(!shown.includes('<!channel>') && !shown.includes('<!here>'));
-    assert.match(shown, /&lt;!here&gt; &amp; co/);
-});
-
-test('a burst of clicks becomes one redraw', async () => {
-    const slack = fakeSlack(ws);
-    const bot = new PollBot({ recountDelayMs: 20, seedGapMs: 0 });
-    await slack.mention(bot, 'UANA', 'Lunch? | Tacos | Pizza');
+    await slack.mention(bot, 'UANA', 'Lunch <!channel>? | <!here> & co | <@UEVIL> 5');
     const poll = slack.polls()[0].ts;
-    const updatesBefore = slack.calls.filter(c => c === 'chat.update').length;
-    const clicks = ['U1', 'U2', 'U3', 'U4'].flatMap(u => ['Tacos', 'Pizza'].map(o => [u, o]));
-    for (const [u, o] of clicks) slack.messages.get(slack.option(poll, o))!.reactions.get('five')!.push(u);
-    await Promise.all(clicks.map(([u, o]) => bot.onReaction(slack.client, ws, { user: u, reaction: 'five', item_user: 'UBOT', item: { type: 'message', channel: 'C1', ts: slack.option(poll, o) } })));
-    await bot.idle();
-    assert.equal(slack.calls.filter(c => c === 'chat.update').length - updatesBefore, 1);
-    assert.match(slack.shown(poll), /4 people have voted/);
+    const shown = slack.shown(poll);
+    assert.ok(!shown.includes('<!channel>') && !shown.includes('<!here>') && !shown.includes('<@UEVIL>'));
+    await slack.addOption(bot, 'URAJ', poll, 'x\n<@UEVIL> 5');
+    // read back as a fresh process would: no ballot for UEVIL anywhere, names intact
+    const reread = parsePollMessage('C1', slack.messages.get(poll));
+    assert.deepEqual(reread!.options.map(o => o.name), ['<!here> & co', '<@UEVIL> 5', 'x <@UEVIL> 5']);
+    assert.ok(reread!.options.every(o => o.scores.size === 0));
+});
+
+test('the largest poll allowed still fits in a Slack message, and reads back intact', () => {
+    const poll = { channel: 'C1', ts: '1.1', creator: 'U0123456789', question: 'q'.repeat(300),
+        options: Array.from({ length: 40 }, (_, i) => ({ id: `o${i + 1}`, name: `${i}`.padEnd(80, '&'),
+            scores: new Map(Array.from({ length: MAX_VOTERS }, (_, v) => [`U${String(v).padStart(10, '0')}`, v % 6] as [string, number])) })) };
+    const { blocks } = renderPoll(poll);
+    assert.ok(blocks.length <= 50, `${blocks.length} blocks`);
+    for (const b of blocks) if (b.text) assert.ok(b.text.text.length <= 3000, `a block has ${b.text.text.length} characters`);
+    const reread = parsePollMessage('C1', { ts: '1.1', blocks: JSON.parse(JSON.stringify(blocks)) })!;
+    assert.deepEqual(reread.options.map(o => [o.id, o.name, [...o.scores].sort()]), poll.options.map(o => [o.id, o.name, [...o.scores].sort()]));
+    assert.equal(reread.question, poll.question);
 });

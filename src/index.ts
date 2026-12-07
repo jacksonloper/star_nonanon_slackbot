@@ -7,7 +7,7 @@ import { App, type Installation, type InstallationQuery } from '@slack/bolt';
 import { PollBot, type SlackClient } from './bot.ts';
 import { TokenStore } from './tokens.ts';
 
-export const BOT_SCOPES = ['app_mentions:read', 'chat:write', 'reactions:read', 'reactions:write'];
+export const BOT_SCOPES = ['app_mentions:read', 'chat:write'];
 
 const env = (name: string): string | undefined => process.env[name]?.trim() || undefined;
 const need = (name: string): string => {
@@ -62,9 +62,26 @@ app.event('app_mention', async ({ event, client, context }) => {
         { channel: event.channel, user: event.user, text: event.text, ts: event.ts, thread_ts: event.thread_ts });
 });
 
-for (const name of ['reaction_added', 'reaction_removed'] as const) {
-    app.event(name, async ({ event, client, context }) => {
-        await bot.onReaction(client as unknown as SlackClient, workspace(context), event);
+for (const [actionId, handle] of [['vote', bot.onVoteClick.bind(bot)], ['add_option', bot.onAddClick.bind(bot)]] as const) {
+    app.action(actionId, async ({ ack, body, client, context, respond }) => {
+        await ack();
+        if (body.type !== 'block_actions' || !body.message || !body.channel) return;
+        try {
+            const message = await handle(client as unknown as SlackClient, workspace(context),
+                { channel: body.channel.id, user: body.user.id, trigger_id: body.trigger_id, message: body.message });
+            if (message) await respond({ response_type: 'ephemeral', replace_original: false, text: message });
+        } catch (err) {
+            console.error(`${actionId} click failed`, (err as any)?.data?.error ?? (err as Error).message);
+            await respond({ response_type: 'ephemeral', replace_original: false, text: "Sorry, I couldn't open the form. Try again." });
+        }
+    });
+}
+
+for (const [callbackId, handle] of [['cast_vote', bot.onVoteSubmit.bind(bot)], ['add_option', bot.onAddSubmit.bind(bot)]] as const) {
+    app.view(callbackId, async ({ ack, body, view, client, context }) => {
+        const answer = await handle(client as unknown as SlackClient, workspace(context),
+            { user: body.user.id, where: view.private_metadata, values: view.state.values });
+        await (answer ? ack(answer) : ack());
     });
 }
 

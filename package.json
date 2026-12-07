@@ -1,7 +1,7 @@
 {
   "name": "star-nonanon-slackbot",
   "version": "0.1.0",
-  "description": "STAR Voting polls in Slack, where the votes are emoji reactions in a thread",
+  "description": "STAR Voting polls in Slack, with everyone's scores shown on the poll message",
   "private": true,
   "type": "module",
   "license": "MIT",

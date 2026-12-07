@@ -1,7 +1,7 @@
 # Hosted app: replace YOUR-HOST with the public HTTPS host the bot runs on.
 display_information:
   name: STAR Poll
-  description: STAR Voting polls where the votes are reactions in a thread
+  description: STAR Voting polls with everyone's scores shown on the poll
 features:
   bot_user:
     display_name: STAR Poll
@@ -13,17 +13,14 @@ oauth_config:
     bot:
       - app_mentions:read
       - chat:write
-      - reactions:read
-      - reactions:write
 settings:
   event_subscriptions:
     request_url: https://YOUR-HOST/slack/events
     bot_events:
       - app_mention
-      - reaction_added
-      - reaction_removed
   interactivity:
-    is_enabled: false
+    is_enabled: true
+    request_url: https://YOUR-HOST/slack/events
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
