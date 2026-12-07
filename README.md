@@ -1,8 +1,8 @@
 # star_nonanon_slackbot
 
 STAR Voting polls in Slack for everyday questions like "where for lunch?". Everyone's
-scores are shown on the poll, anyone can add an option, and votes can be changed. The poll
-message is the only record: the bot keeps no database of polls or votes.
+scores are visible, anyone can add an option, and votes can be changed. The poll lives
+entirely in Slack: the bot keeps no database of polls or votes.
 
 **Status: first draft, `buttons` branch.** Tested against a pretend Slack. The `main`
 branch holds an earlier design where votes were emoji reactions in a thread.
@@ -18,8 +18,10 @@ Invite the bot to a channel, then mention it:
 - The bot posts the poll with a **Vote** button and an **Add an option** button.
 - **Vote** opens a form with a score from 0 to 5 for each option. Voting again shows your
   current scores and replaces them.
-- The poll message shows who is winning, the runoff, each option's total, and every
-  person's score for every option.
+- The poll message stays short: one line per option with its average as stars, then the
+  winner and how the runoff split (prefer one, prefer the other, equal support).
+- A reply in the poll's thread lists every person's score for every option. The bot
+  rewrites it after each change.
 - An option added after you voted counts as 0 on your ballot until you vote again.
 
 Polls never close; the standing is always current.
@@ -32,9 +34,15 @@ to head, then by number of 5s; if that doesn't settle it, the poll reports a tie
 
 ## If the bot goes away
 
-The poll stays readable in Slack, with every score and the last standing. Voting, changing
-a vote and adding options stop until the bot is back. When it returns, the first button
-click on a poll hands the bot that poll's message, and it carries on from there.
+The poll stays readable in Slack, with the last standing on the poll message and every
+score in its thread. Voting, changing a vote and adding options stop until the bot is
+back. When it returns, the first button click on a poll hands the bot that poll's message,
+and it carries on from there.
+
+The bot rebuilds a poll from the poll message alone. Option names are read from its lines.
+The ballots are packed into the two buttons' hidden values (`UANA:503,URAJ:250`: a voter,
+then one digit per option), which Slack hands back with every click. The thread reply is
+for people and is never read back.
 
 ## What it stores
 
@@ -52,9 +60,10 @@ Button clicks and form submissions on its own polls reach it without any permiss
 
 ## Limits
 
-- 40 options, each up to 80 characters.
-- 120 voters per poll. Every score is text in the poll message, and Slack caps how much a
-  message can hold.
+- 30 options, each up to 80 characters.
+- The ballots must fit in the two buttons, about 4,000 characters. That is roughly 220
+  voters on a 5-option poll and 90 on a 30-option poll. A poll that is full says so and
+  refuses further voters and options.
 
 ## Try it in one workspace (no public URL needed)
 
@@ -82,10 +91,11 @@ latest, so two copies of the bot handling the same poll could overwrite each oth
 
 ## Things to find out in a real workspace
 
-- A button click hands the bot the message's full layout, including block ids and the
-  text of each block exactly as the bot wrote it. Rebuilding after a restart depends on it.
-- Editing a message to add someone's name as a mention doesn't notify them.
-- Slack accepts a poll message at the size limits above.
+- A button click hands the bot the message's full layout, including block ids, button
+  values, and the text of each block exactly as the bot wrote it. Rebuilding after a
+  restart depends on it.
+- Editing the thread reply to add someone's name as a mention doesn't notify them.
+- Slack accepts messages at the size limits above.
 
 ## Known gaps
 

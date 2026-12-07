@@ -6,8 +6,8 @@
 // the poll in memory, and every change goes: copy, change, write to Slack, keep.
 
 import {
-    MAX_QUESTION_LENGTH, MAX_VOTERS,
-    addOption, addOptionForm, checkNewOptions, parsePollMessage, readVoteForm, renderPoll, setBallot, splitParts, unesc, voteForm, votersOf,
+    MAX_QUESTION_LENGTH,
+    addOption, addOptionForm, checkNewOptions, fits, parsePollMessage, readVoteForm, renderDetails, renderPoll, setBallot, splitParts, unesc, voteForm,
     type Poll,
 } from './poll.ts';
 
@@ -27,7 +27,8 @@ export interface Submission { user: string; where: string; values: any }
 /** What a form submission answers Slack with: nothing (close the form) or errors under fields. */
 export type FormAnswer = void | { response_action: 'errors'; errors: Record<string, string> };
 
-const copyOf = (poll: Poll): Poll => ({ ...poll, options: poll.options.map(o => ({ ...o, scores: new Map(o.scores) })) });
+const copyOf = (poll: Poll): Poll => ({ ...poll, options: [...poll.options], ballots: new Map([...poll.ballots].map(([user, scores]) => [user, [...scores]])) });
+const FULL = 'This poll is full: it can\'t hold any more votes or options.';
 const STALE = 'This form is out of date. Close it and click the button on the poll again.';
 
 export class PollBot {
@@ -74,13 +75,24 @@ export class PollBot {
             const next = copyOf(held);
             const problem = apply(next);
             if (problem) return fail(problem);
+            if (!fits(next)) return fail(FULL);
             try {
+                // The thread reply has to exist before the poll message can point at it.
+                if (next.ballots.size && !next.detailTs) {
+                    next.detailTs = (await slack.chat.postMessage({ channel: next.channel, thread_ts: next.ts, unfurl_links: false, ...renderDetails(next) })).ts;
+                }
                 await slack.chat.update({ channel: next.channel, ts: next.ts, ...renderPoll(next) });
             } catch (err) {
                 this.log('could not update the poll message', err);
                 return fail("Slack wouldn't let me update the poll. Try again in a moment.");
             }
             this.polls.set(key, next);
+            // The poll message is the record and is already written; the thread reply is a
+            // readable copy, so a failure here is logged and repaired by the next change.
+            if (next.detailTs && held.detailTs) {
+                await slack.chat.update({ channel: next.channel, ts: next.detailTs, ...renderDetails(next) })
+                    .catch(err => this.log('could not update the scores in the thread', err));
+            }
         });
     }
 
@@ -98,7 +110,7 @@ export class PollBot {
         const problem = checkNewOptions(options, []) ?? (question.length > MAX_QUESTION_LENGTH ? `The question can be at most ${MAX_QUESTION_LENGTH} characters.` : null);
         if (problem) return say(problem);
 
-        const poll: Poll = { channel: event.channel, ts: '', creator: event.user, question, options: [] };
+        const poll: Poll = { channel: event.channel, ts: '', creator: event.user, question, options: [], ballots: new Map() };
         for (const name of options) addOption(poll, name);
         const posted = await slack.chat.postMessage({ channel: event.channel, unfurl_links: false, ...renderPoll(poll) });
         poll.ts = posted.ts!;
@@ -126,9 +138,7 @@ export class PollBot {
         const scores = readVoteForm(form.values);
         const firstField = Object.keys(form.values ?? {}).find(k => k.startsWith('score|')) ?? 'score|';
         return this.change(slack, ws, form.where, firstField, poll => {
-            const voters = votersOf(poll);
-            if (!voters.includes(form.user) && voters.length >= MAX_VOTERS) return `This poll has reached its limit of ${MAX_VOTERS} voters.`;
-            if (!poll.options.some(o => scores.has(o.id))) return STALE;
+            if (![...scores.keys()].some(i => i < poll.options.length)) return STALE;
             setBallot(poll, form.user, scores);
             return null;
         });
@@ -138,7 +148,7 @@ export class PollBot {
         const name = String(form.values?.option?.value?.value ?? '').replace(/\s+/g, ' ').trim();
         return this.change(slack, ws, form.where, 'option', poll => {
             if (!name) return 'Type the option to add.';
-            const problem = checkNewOptions([name], poll.options.map(o => o.name));
+            const problem = checkNewOptions([name], poll.options);
             if (problem) return problem;
             addOption(poll, name);
             return null;

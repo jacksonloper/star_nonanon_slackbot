@@ -76,6 +76,9 @@ export function fakeSlack(ws: Workspace, channel = 'C1') {
             return this.submit(bot, user, form, { 'New option': name });
         },
         polls: () => [...messages.values()].filter(m => !m.thread_ts && m.user === ws.botUserId && m.blocks),
+        /** What a person would read in the poll's thread reply listing everyone's scores. */
+        details: (ts: string) => [...messages.values()].filter(m => m.thread_ts === ts && m.user === ws.botUserId && m.blocks)
+            .map(m => m.blocks!.map(b => b.text.text).join('\n')).join('\n---\n'),
         botReplies: () => [...messages.values()].filter(m => m.user === ws.botUserId && !m.blocks).map(m => m.text),
         /** Everything a person would read on the poll message. */
         shown: (ts: string) => (messages.get(ts)!.blocks ?? []).map(b => b.text?.text ?? b.elements?.map((e: any) => e.text?.text ?? e.text).join(' | ') ?? '').join('\n'),

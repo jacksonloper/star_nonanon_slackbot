@@ -1,93 +1,125 @@
-// A poll, as it exists in Slack. The poll message is the only record: what people read
-// on it is also what the bot reads back to rebuild the poll. Nothing is stored elsewhere.
+// A poll, as it exists in Slack. Nothing about a poll is stored anywhere else.
 //
-//   *Where for lunch?*                      <- block id carries who started it
-//   🏆 Pizza is winning. 3 people have voted.
-//   *Tacos*                                 <- one block per option; block id is its id
-//   10 points · average 3.3
-//   @ana 5 · @raj 2 · @mei 3                <- every ballot's score for this option
+//   *Where for lunch?*                                   <- the poll message, kept short
+//   ★★★☆☆ 3.3  Tacos
+//   ★★★☆☆ 3.0  Pizza
+//   🏆 Pizza · runoff: Pizza 67% · Tacos 33% · equal 0% · 3 voters
 //   [Vote] [Add an option]
+//     └ thread reply: who gave what, rewritten after every change
+//
+// The poll message is what the bot rebuilds a poll from: option names are read from its
+// lines, and every ballot rides, unseen, in the two buttons' values, which Slack hands
+// back with each click. The thread reply is for people to read and is never read back.
 
 import { tallyStar, type Tally } from './star.ts';
 
-export const MAX_OPTIONS = 40;          // a Slack message holds 50 blocks; a few are ours
+export const MAX_OPTIONS = 30;
 export const MAX_OPTION_LENGTH = 80;
 export const MAX_QUESTION_LENGTH = 300;
-/** Each option's block lists every voter, and a block's text is capped at 3,000 characters. */
-export const MAX_VOTERS = 120;
+/** A button's value holds 2,000 characters, and there are two buttons. */
+const BALLOT_ROOM = 2 * 1990;
 
-export interface Option { id: string; name: string; scores: Map<string, number> }
-export interface Poll { channel: string; ts: string; creator: string; question: string; options: Option[] }
+export interface Poll {
+    channel: string;
+    ts: string;
+    creator: string;
+    question: string;
+    /** The thread reply listing everyone's scores; absent until the first vote. */
+    detailTs?: string;
+    options: string[];
+    /** One score per option, in the options' order. */
+    ballots: Map<string, number[]>;
+}
 
 export const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 export const unesc = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const short = (name: string, max: number) => name.length > max ? `${name.slice(0, max - 1)}…` : name;
 
-const HEAD = 'starpoll2|';
-const OPT = 'opt|';
+const HEAD = 'starpoll3|';
+const OPTIONS = 'options|';
+const BALLOTS = 'b1:';
 
-/** Everyone who has cast a ballot, in a stable order. */
-export const votersOf = (poll: Poll): string[] => [...new Set(poll.options.flatMap(o => [...o.scores.keys()]))].sort();
+export const tallyOf = (poll: Poll): Tally => tallyStar(poll.options.length, [...poll.ballots.values()]);
 
-/** An option added after someone voted counts as 0 on their ballot until they vote again. */
-export function tallyOf(poll: Poll): Tally {
-    const voters = votersOf(poll);
-    return tallyStar(poll.options.length, voters.map(v => poll.options.map(o => o.scores.get(v) ?? 0)));
+/** Replaces one person's ballot. `scores` is by option number; options it leaves out keep their old score, or 0. */
+export function setBallot(poll: Poll, user: string, scores: Map<number, number>): void {
+    const old = poll.ballots.get(user) ?? [];
+    poll.ballots.set(user, poll.options.map((_, i) => scores.get(i) ?? old[i] ?? 0));
 }
 
-/** Replaces one person's ballot. `scores` is by option id; options it doesn't mention are left alone. */
-export function setBallot(poll: Poll, user: string, scores: Map<string, number>): void {
-    for (const o of poll.options) {
-        const s = scores.get(o.id);
-        if (s !== undefined) o.scores.set(user, s);
+/** Everyone who has already voted counts as 0 on a new option until they vote again. */
+export function addOption(poll: Poll, name: string): void {
+    poll.options.push(name);
+    for (const b of poll.ballots.values()) b.push(0);
+}
+
+// ---- ballots, packed into the buttons ----
+
+/** "UANA:503,URAJ:250": each voter, then one digit per option. */
+const packBallots = (poll: Poll) => [...poll.ballots.entries()].map(([user, scores]) => `${user}:${scores.join('')}`).join(',');
+
+function unpackBallots(packed: string, nOptions: number): Map<string, number[]> {
+    const ballots = new Map<string, number[]>();
+    for (const part of packed.split(',')) {
+        const m = /^([A-Z0-9]+):([0-5]*)$/.exec(part);
+        if (!m) continue;
+        const scores = [...m[2]].map(Number).slice(0, nOptions);
+        while (scores.length < nOptions) scores.push(0);
+        ballots.set(m[1], scores);
     }
+    return ballots;
 }
 
-export function addOption(poll: Poll, name: string): Option {
-    const next = 1 + Math.max(0, ...poll.options.map(o => Number(o.id.slice(1)) || 0));
-    const option = { id: `o${next}`, name, scores: new Map<string, number>() };
-    poll.options.push(option);
-    return option;
-}
+/** Whether the poll's ballots still fit in the buttons. Checked before accepting a change. */
+export const fits = (poll: Poll): boolean => packBallots(poll).length <= BALLOT_ROOM;
 
-const list = (names: string[]) => names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+// ---- the poll message ----
 
-/** The standing names several options in one block, so long names are shortened there. */
-const short = (name: string) => name.length > 40 ? `${name.slice(0, 39)}…` : name;
+const stars = (average: number) => '★'.repeat(Math.round(average)) + '☆'.repeat(5 - Math.round(average));
+const percent = (n: number, of: number) => `${Math.round(100 * n / of)}%`;
 
 function standing(poll: Poll, t: Tally): string {
-    const name = (i: number) => `*${esc(short(poll.options[i].name))}*`;
-    if (poll.options.length === 0) return '_No options yet._';
-    if (t.voters === 0) return '_No votes yet._';
-    const people = `${t.voters} ${t.voters === 1 ? 'person has' : 'people have'} voted`;
-    if (t.winner === null) return `:scales: Tied between ${t.tied.length > 4 ? `${t.tied.length} options` : list(t.tied.map(name))}. ${people}.`;
-    let line = `:trophy: ${name(t.winner)} is winning. ${people}.`;
+    const name = (i: number) => esc(short(poll.options[i], 40));
+    if (poll.options.length === 0) return 'No options yet';
+    if (t.voters === 0) return 'No votes yet';
+    const voters = `${t.voters} voter${t.voters === 1 ? '' : 's'}`;
+    const parts: string[] = [];
+    if (t.winner !== null) parts.push(`:trophy: *${name(t.winner)}*`);
+    else parts.push(`:scales: Tied: ${t.tied.length > 4 ? `${t.tied.length} options` : t.tied.map(name).join(', ')}`);
     if (t.runoff) {
         const [a, b] = t.finalists;
-        line += `\nRunoff: ${t.runoff.forA} prefer ${esc(short(poll.options[a].name))}, ${t.runoff.forB} prefer ${esc(short(poll.options[b].name))}, ${t.runoff.noPreference} have no preference.`;
+        parts.push(`runoff: ${name(a)} ${percent(t.runoff.forA, t.voters)} · ${name(b)} ${percent(t.runoff.forB, t.voters)} · equal ${percent(t.runoff.noPreference, t.voters)}`);
     }
-    return line;
+    return [...parts, voters].join(' · ');
+}
+
+/** Lines gathered into as few blocks as will hold them (a block's text is capped at 3,000 characters). */
+function chunk(lines: string[], room = 2900): string[] {
+    const chunks: string[] = [];
+    for (const line of lines) {
+        if (chunks.length && chunks.at(-1)!.length + 1 + line.length <= room) chunks[chunks.length - 1] += `\n${line}`;
+        else chunks.push(line);
+    }
+    return chunks;
 }
 
 export function renderPoll(poll: Poll) {
     const t = tallyOf(poll);
-    const optionText = (o: Option, i: number) => {
-        const lines = [`*${esc(o.name)}*`];
-        if (t.voters) lines.push(`${t.totals[i]} point${t.totals[i] === 1 ? '' : 's'} · average ${(t.totals[i] / t.voters).toFixed(1)}`);
-        // highest first; this line is also where ballots are read back from
-        const given = [...o.scores.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-        if (given.length) lines.push(given.map(([user, score]) => `<@${user}> ${score}`).join(' · '));
-        return lines.join('\n');
-    };
+    const lines = poll.options.map((o, i) => {
+        const average = t.voters ? t.totals[i] / t.voters : 0;
+        return `${stars(average)} ${average.toFixed(1)}  *${esc(o)}*`;
+    });
+    const packed = packBallots(poll);
     const blocks: any[] = [
-        { type: 'section', block_id: `${HEAD}${poll.creator}`, text: { type: 'mrkdwn', text: `*${esc(poll.question)}*` } },
-        { type: 'section', block_id: 'standing', text: { type: 'mrkdwn', text: standing(poll, t) } },
-        ...poll.options.map((o, i) => ({ type: 'section', block_id: `${OPT}${o.id}`, text: { type: 'mrkdwn', text: optionText(o, i) } })),
+        { type: 'section', block_id: `${HEAD}${poll.creator}|${poll.detailTs ?? ''}`, text: { type: 'mrkdwn', text: `*${esc(poll.question)}*` } },
+        ...chunk(lines).map((text, i) => ({ type: 'section', block_id: `${OPTIONS}${i}`, text: { type: 'mrkdwn', text } })),
+        { type: 'context', block_id: 'standing', elements: [{ type: 'mrkdwn', text: standing(poll, t) }] },
         { type: 'actions', block_id: 'actions', elements: [
-            ...(poll.options.length ? [{ type: 'button', action_id: 'vote', style: 'primary', text: { type: 'plain_text', text: t.voters ? 'Vote or change your vote' : 'Vote' } }] : []),
-            { type: 'button', action_id: 'add_option', text: { type: 'plain_text', text: 'Add an option' } },
+            { type: 'button', action_id: 'vote', style: 'primary', text: { type: 'plain_text', text: 'Vote' }, value: BALLOTS + packed.slice(0, 1990) },
+            { type: 'button', action_id: 'add_option', text: { type: 'plain_text', text: 'Add an option' }, value: BALLOTS + packed.slice(1990) },
         ] },
         { type: 'context', block_id: 'about', elements: [{ type: 'mrkdwn', text:
-            `STAR Voting poll by <@${poll.creator}>. Score each option from 0 to 5; the two highest go to a runoff. Everyone's scores are shown here.` }] },
+            `STAR Voting poll by <@${poll.creator}>${poll.detailTs ? ' · everyone\'s scores are in the thread' : ''}` }] },
     ];
     return { text: `STAR poll: ${poll.question}`, blocks };
 }
@@ -97,18 +129,35 @@ export function parsePollMessage(channel: string, message: any): Poll | null {
     const blocks: any[] = message?.blocks ?? [];
     const head = blocks[0];
     if (typeof message?.ts !== 'string' || typeof head?.block_id !== 'string' || !head.block_id.startsWith(HEAD)) return null;
+    const [creator, detailTs] = head.block_id.slice(HEAD.length).split('|');
     const bare = (text: unknown) => unesc(String(text ?? '').replace(/^\*/, '').replace(/\*$/, ''));
-    const options: Option[] = [];
-    for (const b of blocks) {
-        if (typeof b.block_id !== 'string' || !b.block_id.startsWith(OPT)) continue;
-        const lines = String(b.text?.text ?? '').split('\n');
-        const scores = new Map<string, number>();
-        // the name is line 1 and may contain anything; ballots are only read from later lines
-        for (const m of lines.slice(1).join('\n').matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?> ([0-5])(?![0-9])/g)) scores.set(m[1], Number(m[2]));
-        options.push({ id: b.block_id.slice(OPT.length), name: bare(lines[0]), scores });
-    }
-    return { channel, ts: message.ts, creator: head.block_id.slice(HEAD.length), question: bare(head.text?.text), options };
+    // Each option line is "<stars> <average>  *<name>*". The name may contain anything but a line break.
+    const options = blocks.filter(b => typeof b.block_id === 'string' && b.block_id.startsWith(OPTIONS))
+        .flatMap(b => String(b.text?.text ?? '').split('\n'))
+        .map(line => /^\S+ \S+ {2}\*(.*)\*$/.exec(line)?.[1])
+        .filter((name): name is string => name !== undefined).map(unesc);
+    const buttons: any[] = blocks.find(b => b.block_id === 'actions')?.elements ?? [];
+    const value = (id: string) => String(buttons.find(e => e.action_id === id)?.value ?? '').replace(BALLOTS, '');
+    return { channel, ts: message.ts, creator, question: bare(head.text?.text), detailTs: detailTs || undefined,
+        options, ballots: unpackBallots(value('vote') + value('add_option'), options.length) };
 }
+
+// ---- the thread reply ----
+
+/** Who gave what, for people to read. */
+export function renderDetails(poll: Poll) {
+    const t = tallyOf(poll);
+    const name = (i: number) => esc(short(poll.options[i], 30));
+    const totals = `*Totals:* ${poll.options.map((_, i) => `${name(i)} ${t.totals[i]}`).join(' · ')}`;
+    const voters = [...poll.ballots.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([user, scores]) => `<@${user}>: ${scores.map((s, i) => `${name(i)} ${s}`).join(' · ')}`);
+    const MAX_BLOCKS = 45;
+    let chunks = chunk([`*Everyone's scores* (${t.voters} voter${t.voters === 1 ? '' : 's'}), updated after every vote`, totals, ...voters]);
+    if (chunks.length > MAX_BLOCKS) chunks = [...chunks.slice(0, MAX_BLOCKS), '_Too many voters to list them all here._'];
+    return { text: `Everyone's scores: ${poll.question}`, blocks: chunks.map(text => ({ type: 'section', text: { type: 'mrkdwn', text: short(text, 2990) } })) };
+}
+
+// ---- starting a poll, and the two pop-up forms ----
 
 /** Splits "Question | A | B" (or one per line) and tidies each part. */
 export function splitParts(text: string): string[] {
@@ -126,35 +175,33 @@ export function checkNewOptions(adding: string[], existing: string[]): string | 
     return null;
 }
 
-// ---- the two pop-up forms ----
-
 const plain = (text: string) => ({ type: 'plain_text' as const, text, emoji: true });
-const SCORE_LABELS = ['0', '1', '2', '3', '4', '5'];
-const scoreOption = (score: number) => ({ text: plain(SCORE_LABELS[score]), value: String(score) });
+const scoreOption = (score: number) => ({ text: plain(String(score)), value: String(score) });
 
 /** `where` travels with the form so the submission knows which poll it is for. */
 export function voteForm(poll: Poll, user: string, where: string) {
+    const mine = poll.ballots.get(user);
     return {
         type: 'modal' as const, callback_id: 'cast_vote', private_metadata: where,
         title: plain('Vote'), submit: plain('Save my vote'), close: plain('Cancel'),
         blocks: [
-            { type: 'section', text: { type: 'mrkdwn', text: `*${esc(poll.question)}*\nScore each option from 0 (worst) to 5 (best). You can give the same score to more than one, and change your vote any time. Your scores will be shown on the poll.` } },
-            ...poll.options.map(o => ({
-                type: 'input', block_id: `score|${o.id}`, label: plain(o.name),
-                element: { type: 'static_select', action_id: 'value', options: SCORE_LABELS.map((_, s) => scoreOption(s)), initial_option: scoreOption(o.scores.get(user) ?? 0) },
+            { type: 'section', text: { type: 'mrkdwn', text: `*${esc(poll.question)}*\nScore each option from 0 (worst) to 5 (best). You can give the same score to more than one, and change your vote any time. Your scores will be shown in the poll's thread.` } },
+            ...poll.options.map((o, i) => ({
+                type: 'input', block_id: `score|${i}`, label: plain(o),
+                element: { type: 'static_select', action_id: 'value', options: [0, 1, 2, 3, 4, 5].map(scoreOption), initial_option: scoreOption(mine?.[i] ?? 0) },
             })),
         ],
     };
 }
 
-/** Scores by option id. Anything that isn't a whole number from 0 to 5 is dropped. */
-export function readVoteForm(values: any): Map<string, number> {
-    const scores = new Map<string, number>();
+/** Scores by option number. Anything that isn't a whole number from 0 to 5 is dropped. */
+export function readVoteForm(values: any): Map<number, number> {
+    const scores = new Map<number, number>();
     for (const [blockId, block] of Object.entries(values ?? {})) {
-        if (!blockId.startsWith('score|')) continue;
+        const index = /^score\|(\d+)$/.exec(blockId)?.[1];
         const raw = (block as any)?.value?.selected_option?.value;
         const n = raw === undefined || raw === null ? NaN : Number(raw);
-        if (Number.isInteger(n) && n >= 0 && n <= 5) scores.set(blockId.slice('score|'.length), n);
+        if (index !== undefined && Number.isInteger(n) && n >= 0 && n <= 5) scores.set(Number(index), n);
     }
     return scores;
 }
