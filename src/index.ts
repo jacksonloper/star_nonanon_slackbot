@@ -77,11 +77,22 @@ for (const [actionId, handle] of [['vote', bot.onVoteClick.bind(bot)], ['add_opt
     });
 }
 
+app.action(/^star\|[0-5]$/, async ({ ack, body, action, client, context }) => {
+    await ack();
+    if (body.type !== 'block_actions' || !body.view || action.type !== 'button') return;
+    try {
+        await bot.onStarClick(client as unknown as SlackClient, workspace(context),
+            { viewId: body.view.id, where: body.view.private_metadata, blockId: (action as { block_id?: string }).block_id ?? '', value: action.value ?? '' });
+    } catch (err) {
+        console.error('star click failed', (err as any)?.data?.error ?? (err as Error).message);
+    }
+});
+
 for (const [callbackId, handle] of [['cast_vote', bot.onVoteSubmit.bind(bot)], ['add_option', bot.onAddSubmit.bind(bot)]] as const) {
     app.view(callbackId, async ({ ack, body, view, client, context }) => {
         const answer = await handle(client as unknown as SlackClient, workspace(context),
-            { user: body.user.id, where: view.private_metadata, values: view.state.values });
-        await (answer ? ack(answer) : ack());
+            { user: body.user.id, where: view.private_metadata, values: view.state.values, viewId: view.id });
+        await (answer ? ack(answer as any) : ack());
     });
 }
 

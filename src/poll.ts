@@ -176,34 +176,65 @@ export function checkNewOptions(adding: string[], existing: string[]): string | 
 }
 
 const plain = (text: string) => ({ type: 'plain_text' as const, text, emoji: true });
-const scoreOption = (score: number) => ({ text: plain(String(score)), value: String(score) });
 
 /** `where` travels with the form so the submission knows which poll it is for. */
-export function voteForm(poll: Poll, user: string, where: string) {
-    const mine = poll.ballots.get(user);
+/** Where a vote form belongs and the scores picked in it so far. Travels in the form itself. */
+export interface VoteDraft { c: string; t: string; s: number[] }
+
+const isScore = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 5;
+
+/** The scores a form starts from or carries: one per option, 0 where there is none. */
+export const draftScores = (poll: Poll, from: unknown): number[] =>
+    poll.options.map((_, i) => { const n = Array.isArray(from) ? from[i] : undefined; return isScore(n) ? n : 0; });
+
+/**
+ * The vote form: under each option a row of buttons, 0 then five stars. Tapping a star
+ * fills the row up to it; nothing is saved until the form is submitted.
+ */
+export function voteForm(poll: Poll, at: { c: string; t: string }, scores: number[], note?: string) {
+    const draft: VoteDraft = { c: at.c, t: at.t, s: scores };
     return {
-        type: 'modal' as const, callback_id: 'cast_vote', private_metadata: where,
+        type: 'modal' as const, callback_id: 'cast_vote', private_metadata: JSON.stringify(draft),
         title: plain('Vote'), submit: plain('Save my vote'), close: plain('Cancel'),
         blocks: [
-            { type: 'section', text: { type: 'mrkdwn', text: `*${esc(poll.question)}*\nScore each option from 0 (worst) to 5 (best). You can give the same score to more than one, and change your vote any time. Your scores will be shown in the poll's thread.` } },
-            ...poll.options.map((o, i) => ({
-                type: 'input', block_id: `score|${i}`, label: plain(o),
-                element: { type: 'static_select', action_id: 'value', options: [0, 1, 2, 3, 4, 5].map(scoreOption), initial_option: scoreOption(mine?.[i] ?? 0) },
-            })),
+            ...(note ? [{ type: 'section', text: { type: 'mrkdwn', text: `:warning: ${esc(note)}` } }] : []),
+            { type: 'section', text: { type: 'mrkdwn', text: `*${esc(poll.question)}*\nTap a star to score each option, or 0 for none. You can give the same score to more than one, and change your vote any time. Your scores will be shown in the poll's thread.` } },
+            ...poll.options.flatMap((o, i) => [
+                { type: 'section', block_id: `name|${i}`, text: plain(o) },
+                {
+                    type: 'actions', block_id: `score|${i}`,
+                    elements: [0, 1, 2, 3, 4, 5].map(n => ({
+                        type: 'button', action_id: `star|${n}`, value: String(n),
+                        text: plain(n === 0 ? '0' : n <= scores[i] ? ':star:' : '☆'),
+                        accessibility_label: `Score ${n} for ${o}`.slice(0, 75),
+                    })),
+                },
+            ]),
         ],
     };
 }
 
-/** Scores by option number. Anything that isn't a whole number from 0 to 5 is dropped. */
-export function readVoteForm(values: any): Map<number, number> {
-    const scores = new Map<number, number>();
-    for (const [blockId, block] of Object.entries(values ?? {})) {
-        const index = /^score\|(\d+)$/.exec(blockId)?.[1];
-        const raw = (block as any)?.value?.selected_option?.value;
-        const n = raw === undefined || raw === null ? NaN : Number(raw);
-        if (index !== undefined && Number.isInteger(n) && n >= 0 && n <= 5) scores.set(Number(index), n);
-    }
-    return scores;
+/** What replaces a vote form that can't be used any more. */
+export function voteNotice(message: string) {
+    return {
+        type: 'modal' as const, title: plain('Vote'), close: plain('Close'),
+        blocks: [{ type: 'section', text: { type: 'mrkdwn', text: esc(message) } }],
+    };
+}
+
+/** Reads what a vote form carries. Null if it isn't one of ours. */
+export function readVoteDraft(metadata: unknown): VoteDraft | null {
+    try {
+        const d = JSON.parse(String(metadata));
+        return typeof d?.c === 'string' && typeof d?.t === 'string' ? { c: d.c, t: d.t, s: Array.isArray(d.s) ? d.s : [] } : null;
+    } catch { return null; }
+}
+
+/** A star button's option number and score. Null if either is out of range. */
+export function readStarClick(blockId: unknown, value: unknown): { index: number; score: number } | null {
+    const index = /^score\|(\d+)$/.exec(String(blockId))?.[1];
+    const score = Number(value);
+    return index !== undefined && value !== undefined && value !== null && value !== '' && isScore(score) ? { index: Number(index), score } : null;
 }
 
 export function addOptionForm(poll: Poll, where: string) {

@@ -16,8 +16,9 @@ Invite the bot to a channel, then mention it:
 ```
 
 - The bot posts the poll with a **Vote** button and an **Add an option** button.
-- **Vote** opens a form with a score from 0 to 5 for each option. Voting again shows your
-  current scores and replaces them.
+- **Vote** opens a form with a row of five stars under each option (and a 0). Tap a star
+  to fill the row up to it, then save. Voting again shows your current scores and
+  replaces them.
 - The poll message stays short: one line per option with its average as stars, then the
   winner and how the runoff split (prefer one, prefer the other, equal support).
 - A reply in the poll's thread lists every person's score for every option. The bot

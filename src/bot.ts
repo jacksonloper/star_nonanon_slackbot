@@ -7,7 +7,7 @@
 
 import {
     MAX_QUESTION_LENGTH,
-    addOption, addOptionForm, checkNewOptions, fits, parsePollMessage, readVoteForm, renderDetails, renderPoll, setBallot, splitParts, unesc, voteForm,
+    addOption, addOptionForm, checkNewOptions, fits, parsePollMessage, draftScores, readStarClick, readVoteDraft, renderDetails, renderPoll, setBallot, splitParts, unesc, voteForm, voteNotice,
     type Poll,
 } from './poll.ts';
 
@@ -17,24 +17,33 @@ export interface SlackClient {
         postMessage(args: { channel: string; text: string; blocks?: any[]; thread_ts?: string; unfurl_links?: boolean }): Promise<{ ts?: string }>;
         update(args: { channel: string; ts: string; text: string; blocks?: any[] }): Promise<unknown>;
     };
-    views: { open(args: { trigger_id: string; view: any }): Promise<unknown> };
+    views: {
+        open(args: { trigger_id: string; view: any }): Promise<unknown>;
+        update(args: { view_id: string; view: any }): Promise<unknown>;
+    };
 }
 
 export interface Workspace { teamId: string; botUserId: string }
 export interface MentionEvent { channel: string; user: string; text: string; ts: string; thread_ts?: string }
 export interface Click { channel: string; user: string; trigger_id: string; message: any }
-export interface Submission { user: string; where: string; values: any }
-/** What a form submission answers Slack with: nothing (close the form) or errors under fields. */
-export type FormAnswer = void | { response_action: 'errors'; errors: Record<string, string> };
+export interface Submission { user: string; where: string; values: any; viewId?: string }
+/** A tap on a star in an open vote form. */
+export interface StarClick { viewId: string; where: string; blockId: string; value: string }
+/** What a form submission answers Slack with: nothing (close the form), errors under fields, or a replacement form. */
+export type FormAnswer = void | { response_action: 'errors'; errors: Record<string, string> } | { response_action: 'update'; view: any };
 
 const copyOf = (poll: Poll): Poll => ({ ...poll, options: [...poll.options], ballots: new Map([...poll.ballots].map(([user, scores]) => [user, [...scores]])) });
 const FULL = 'This poll is full: it can\'t hold any more votes or options.';
+/** Open vote forms remembered at once. Past this the oldest falls back to what its form carries. */
+const MAX_DRAFTS = 2000;
 const STALE = 'This form is out of date. Close it and click the button on the poll again.';
 
 export class PollBot {
     private polls = new Map<string, Poll>();
     /** One line of work per poll, so two changes to a poll never overlap. */
     private queues = new Map<string, Promise<unknown>>();
+    /** Scores picked so far in open vote forms, by Slack's id for the form. */
+    private drafts = new Map<string, number[]>();
     private log: (msg: string, err?: unknown) => void;
 
     constructor(opts: { log?: (msg: string, err?: unknown) => void } = {}) {
@@ -62,9 +71,8 @@ export class PollBot {
     }
 
     /** Applies a change to a copy of the poll, writes it to Slack, and only then keeps it. */
-    private change(slack: SlackClient, ws: Workspace, where: string, errorBlock: string,
+    private change(slack: SlackClient, ws: Workspace, where: string, fail: (message: string) => FormAnswer,
         apply: (poll: Poll) => string | null): Promise<FormAnswer> {
-        const fail = (message: string): FormAnswer => ({ response_action: 'errors', errors: { [errorBlock]: message } });
         let at: { c?: string; t?: string };
         try { at = JSON.parse(where); } catch { return Promise.resolve(fail(STALE)); }
         if (typeof at?.c !== 'string' || typeof at?.t !== 'string') return Promise.resolve(fail(STALE));
@@ -123,7 +131,32 @@ export class PollBot {
         const poll = this.pollFromClick(ws, click);
         if (!poll) return "I can't read that poll.";
         if (poll.options.length === 0) return 'There are no options yet. Add one first.';
-        await slack.views.open({ trigger_id: click.trigger_id, view: voteForm(poll, click.user, JSON.stringify({ c: poll.channel, t: poll.ts })) });
+        await slack.views.open({ trigger_id: click.trigger_id, view: voteForm(poll, { c: poll.channel, t: poll.ts }, draftScores(poll, poll.ballots.get(click.user))) });
+    }
+
+    /**
+     * A star was tapped in an open vote form: redraw the form with that score. Taps can
+     * arrive faster than Slack redraws, each carrying the form as it was, so the scores
+     * picked so far are kept here and redraws for one form go one at a time.
+     */
+    async onStarClick(slack: SlackClient, ws: Workspace, click: StarClick): Promise<void> {
+        const at = readVoteDraft(click.where);
+        const tap = readStarClick(click.blockId, click.value);
+        if (!at || !tap) return;
+        const poll = this.polls.get(this.key(ws, at.c, at.t));
+        if (!poll) {                              // the bot restarted while the form was open
+            await slack.views.update({ view_id: click.viewId, view: voteNotice(STALE) });
+            return;
+        }
+        const scores = this.drafts.get(click.viewId) ?? at.s;
+        if (tap.index < poll.options.length) scores[tap.index] = tap.score;
+        this.drafts.delete(click.viewId);         // re-added last, so the oldest is first
+        this.drafts.set(click.viewId, scores);
+        if (this.drafts.size > MAX_DRAFTS) this.drafts.delete(this.drafts.keys().next().value!);
+        await this.enqueue(`form:${click.viewId}`, async () => {
+            const now = this.polls.get(this.key(ws, at.c, at.t)) ?? poll;
+            await slack.views.update({ view_id: click.viewId, view: voteForm(now, at, draftScores(now, this.drafts.get(click.viewId) ?? scores)) });
+        }).finally(() => { if (this.queues.size > MAX_DRAFTS) this.queues.delete(`form:${click.viewId}`); });
     }
 
     async onAddClick(slack: SlackClient, ws: Workspace, click: Click): Promise<string | void> {
@@ -134,19 +167,26 @@ export class PollBot {
 
     // ---- forms ----
 
-    onVoteSubmit(slack: SlackClient, ws: Workspace, form: Submission): Promise<FormAnswer> {
-        const scores = readVoteForm(form.values);
-        const firstField = Object.keys(form.values ?? {}).find(k => k.startsWith('score|')) ?? 'score|';
-        return this.change(slack, ws, form.where, firstField, poll => {
-            if (![...scores.keys()].some(i => i < poll.options.length)) return STALE;
-            setBallot(poll, form.user, scores);
+    async onVoteSubmit(slack: SlackClient, ws: Workspace, form: Submission): Promise<FormAnswer> {
+        const at = readVoteDraft(form.where);
+        if (!at) return { response_action: 'update', view: voteNotice(STALE) };
+        const picked = (form.viewId && this.drafts.get(form.viewId)) || at.s;
+        // On a problem the form comes back with a note, still holding what was picked.
+        const fail = (message: string): FormAnswer => {
+            const poll = this.polls.get(this.key(ws, at.c, at.t));
+            return { response_action: 'update', view: poll ? voteForm(poll, at, draftScores(poll, picked), message) : voteNotice(message) };
+        };
+        const answer = await this.change(slack, ws, form.where, fail, poll => {
+            setBallot(poll, form.user, new Map(draftScores(poll, picked).map((score, i) => [i, score])));
             return null;
         });
+        if (!answer && form.viewId) this.drafts.delete(form.viewId);
+        return answer;
     }
 
     onAddSubmit(slack: SlackClient, ws: Workspace, form: Submission): Promise<FormAnswer> {
         const name = String(form.values?.option?.value?.value ?? '').replace(/\s+/g, ' ').trim();
-        return this.change(slack, ws, form.where, 'option', poll => {
+        return this.change(slack, ws, form.where, message => ({ response_action: 'errors', errors: { option: message } }), poll => {
             if (!name) return 'Type the option to add.';
             const problem = checkNewOptions([name], poll.options);
             if (problem) return problem;

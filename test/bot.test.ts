@@ -214,3 +214,14 @@ test('a poll at its limits fits in Slack messages and reads back intact; past th
     assert.match(JSON.stringify(await slack.addOption(bot, 'UANA', poll, 'One more')), /poll is full/);
     assert.match(slack.shown(poll), /248 voters/);
 });
+
+test('taps faster than Slack redraws all count, and the form is redrawn with every one of them', async () => {
+    const { slack, bot, poll } = await lunchPoll();
+    const { form } = await slack.click(bot, 'UANA', poll, 'vote');
+    // Each tap carries the form as first opened, as Slack sends them when they outrun the redraw.
+    const redraws = await Promise.all([slack.tap(bot, form, 'Tacos', 5), slack.tap(bot, form, 'Pizza', 3), slack.tap(bot, form, 'Tacos', 4)]);
+    assert.deepEqual(slack.formShows(redraws.at(-1)), { Tacos: '4', Pizza: '3', Salad: '0' });
+    assert.equal(slack.details(poll), '');                            // nothing saved until submitted
+    assert.equal(await slack.submit(bot, 'UANA', form), undefined);  // submitted with the stale copy
+    assert.match(slack.details(poll), /<@UANA>: Tacos 4 · Pizza 3 · Salad 0/);
+});
