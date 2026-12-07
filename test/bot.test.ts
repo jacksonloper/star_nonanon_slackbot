@@ -83,6 +83,8 @@ test('anyone can add an option; earlier voters count as 0 on it until they vote 
     const { slack, bot, poll } = await lunchPoll();
     await slack.vote(bot, 'UANA', poll, { Tacos: 3 });
     assert.equal(await slack.addOption(bot, 'URAJ', poll, '  Thai   place '), undefined);
+    assert.equal(slack.botReplies().at(-1), '<@URAJ> added an option: *Thai place*');   // in the poll's thread
+    assert.equal([...slack.messages.values()].at(-1)!.thread_ts, poll);
     assert.match(slack.shown(poll), /☆☆☆☆☆ 0\.0 {2}\*Thai place\*/);
     assert.match(slack.details(poll), /<@UANA>: Tacos 3 · Pizza 0 · Salad 0 · Thai place 0/);
     await slack.vote(bot, 'URAJ', poll, { 'Thai place': 5 });

@@ -19,6 +19,8 @@ Invite the bot to a channel, then mention it:
 - **Vote** gives you a ballot: a message only you can see, with a row of five stars under
   each option (and a 0). Tap a star to fill the row up to it, then **Save my vote**.
   Voting again starts from your current scores and replaces them.
+- **Add an option** adds a line to the poll for everyone and posts a note in the poll's
+  thread saying who added what.
 - The poll message stays short: one line per option with its average as stars, then the
   winner and how the runoff split (prefer one, prefer the other, equal support).
 - A reply in the poll's thread lists every person's score for every option. The bot

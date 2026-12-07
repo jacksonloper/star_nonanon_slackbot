@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import {
     MAX_QUESTION_LENGTH,
-    addOption, addOptionForm, checkNewOptions, fits, parsePollMessage, draftScores, readStarClick, readVoteDraft, renderBallot, renderDetails, renderPoll, setBallot, splitParts, unesc,
+    addOption, addOptionForm, addedNote, checkNewOptions, fits, parsePollMessage, draftScores, readStarClick, readVoteDraft, renderBallot, renderDetails, renderPoll, setBallot, splitParts, unesc,
     type VoteDraft,
     type Poll,
 } from './poll.ts';
@@ -220,5 +220,9 @@ export class PollBot {
             return null;
         });
         if (problem) return { response_action: 'errors', errors: { option: problem } };
+        // The edit to the poll message notifies nobody, so say it in the thread too.
+        const at = JSON.parse(form.where) as { c: string; t: string };
+        await slack.chat.postMessage({ channel: at.c, thread_ts: at.t, unfurl_links: false, text: addedNote(form.user, name) })
+            .catch(err => this.log('could not post the note about the new option', err));
     }
 }

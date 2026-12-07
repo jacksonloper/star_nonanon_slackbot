@@ -49,6 +49,9 @@ export function setBallot(poll: Poll, user: string, scores: Map<number, number>)
 }
 
 /** Everyone who has already voted counts as 0 on a new option until they vote again. */
+/** The line posted in the poll's thread when someone adds an option, so people following it hear about it. */
+export const addedNote = (user: string, name: string): string => `<@${user}> added an option: *${esc(name)}*`;
+
 export function addOption(poll: Poll, name: string): void {
     poll.options.push(name);
     for (const b of poll.ballots.values()) b.push(0);
