@@ -4,7 +4,7 @@ import { PollBot } from '../src/bot.ts';
 import { fakeSlack } from './fake-slack.ts';
 
 const ws = { teamId: 'T1', botUserId: 'UBOT' };
-const newBot = (errors: string[] = []) => new PollBot({ recountDelayMs: 0, log: (m, e) => errors.push(`${m}: ${(e as any)?.message ?? e}`) });
+const newBot = (errors: string[] = []) => new PollBot({ recountDelayMs: 0, seedGapMs: 0, log: (m, e) => errors.push(`${m}: ${(e as any)?.message ?? e}`) });
 
 async function lunchPoll() {
     const errors: string[] = [];
@@ -159,7 +159,7 @@ test('user text cannot inject Slack markup into the poll', async () => {
 
 test('a burst of clicks becomes one redraw', async () => {
     const slack = fakeSlack(ws);
-    const bot = new PollBot({ recountDelayMs: 20 });
+    const bot = new PollBot({ recountDelayMs: 20, seedGapMs: 0 });
     await slack.mention(bot, 'UANA', 'Lunch? | Tacos | Pizza');
     const poll = slack.polls()[0].ts;
     const updatesBefore = slack.calls.filter(c => c === 'chat.update').length;

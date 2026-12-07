@@ -38,10 +38,10 @@ export class PollBot {
     private queues = new Map<string, Promise<void>>();
     /** Options whose reactions changed since the last recount, per poll. */
     private dirty = new Map<string, Set<string>>();
-    private opts: { recountDelayMs: number; log: (msg: string, err?: unknown) => void };
+    private opts: { recountDelayMs: number; seedGapMs: number; log: (msg: string, err?: unknown) => void };
 
-    constructor(opts: { recountDelayMs?: number; log?: (msg: string, err?: unknown) => void } = {}) {
-        this.opts = { recountDelayMs: opts.recountDelayMs ?? 1500, log: opts.log ?? (() => {}) };
+    constructor(opts: { recountDelayMs?: number; seedGapMs?: number; log?: (msg: string, err?: unknown) => void } = {}) {
+        this.opts = { recountDelayMs: opts.recountDelayMs ?? 1500, seedGapMs: opts.seedGapMs ?? 1100, log: opts.log ?? (() => {}) };
     }
 
     /** Resolves when nothing is queued. For tests and shutdown. */
@@ -160,8 +160,9 @@ export class PollBot {
             if (options.length === 0) return say(`To add an option, mention me with it, like: <@${ws.botUserId}> Thai place`);
             const problem = checkOptions(options, cached.poll.options.map(o => o.name));
             if (problem) return say(problem);
-            await this.addOptions(slack, ws, cached, options);
+            const added = await this.postOptions(slack, ws, cached, options);
             await this.redraw(slack, ws, cached);
+            await this.seed(slack, event.channel, added);
         });
     }
 
@@ -173,26 +174,38 @@ export class PollBot {
         const cached: Cached = { poll, votes: new Map() };
         this.polls.set(key, cached);
         await this.enqueue(key, async () => {
-            await this.addOptions(slack, ws, cached, options);
+            const added = await this.postOptions(slack, ws, cached, options);
             if (options.length) await this.redraw(slack, ws, cached);
+            await this.seed(slack, channel, added);
         });
     }
 
-    /** Posts each option as a thread reply and puts the numbers under it. */
-    private async addOptions(slack: SlackClient, ws: Workspace, cached: Cached, names: string[]): Promise<void> {
+    /** Posts each option as a thread reply. The caller redraws the poll, then calls seed(). */
+    private async postOptions(slack: SlackClient, ws: Workspace, cached: Cached, names: string[]): Promise<string[]> {
         const { poll } = cached;
+        const added: string[] = [];
         for (const name of names) {
             const posted = await slack.chat.postMessage({ channel: poll.channel, thread_ts: poll.ts, text: esc(name), unfurl_links: false });
             const ts = posted.ts!;
-            // Recorded before the reactions go on, so the poll message lists the option even
-            // if Slack slows us down part-way through.
             poll.options.push({ ts, name });
             cached.votes.set(ts, { scores: new Map(), incomplete: false });
             this.pollOfMessage.set(this.key(ws, poll.channel, ts), this.key(ws, poll.channel, poll.ts));
-            for (const reaction of SEED_REACTIONS) {
-                await slack.reactions.add({ channel: poll.channel, timestamp: ts, name: reaction })
-                    .catch(err => this.opts.log(`could not add :${reaction}: to an option`, err));
-            }
+            added.push(ts);
+        }
+        return added;
+    }
+
+    /**
+     * Puts the numbers under each new option. Slack shows reactions in the order they were
+     * first added, and reactions added in the same instant come out in no particular
+     * order, so this adds one number at a time to all the options and pauses in between.
+     */
+    private async seed(slack: SlackClient, channel: string, optionTs: string[]): Promise<void> {
+        if (optionTs.length === 0) return;
+        for (const [i, reaction] of SEED_REACTIONS.entries()) {
+            if (i > 0 && this.opts.seedGapMs) await sleep(this.opts.seedGapMs);
+            await Promise.all(optionTs.map(ts => slack.reactions.add({ channel, timestamp: ts, name: reaction })
+                .catch(err => this.opts.log(`could not add :${reaction}: to an option`, err))));
         }
     }
 }
