@@ -1,0 +1,21 @@
+{
+  "name": "star-nonanon-slackbot",
+  "version": "0.1.0",
+  "description": "STAR Voting polls in Slack, where the votes are emoji reactions in a thread",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test 'test/*.test.ts'"
+  },
+  "dependencies": {
+    "@slack/bolt": "^5.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
